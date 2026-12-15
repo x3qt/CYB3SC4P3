@@ -639,7 +639,7 @@ function startGameplay() {
   hud.updateArenaStatus();
   hud.showMessage(
     hasTouchControls
-      ? 'Left stick to move · Right stick to aim · Tap Fire'
+      ? 'Left stick to move · Aim with the right stick · Release to fire'
       : 'Click to capture mouse   /   Esc to release',
     5800,
   );

@@ -80,13 +80,14 @@ export function createScan(state, sections) {
       const bounds = new Box3();
       for (const section of sections.values()) bounds.union(section.box);
       const touch = document.body.classList.contains('touch');
-      const compact = h < 520;
+      const compact = h <= 520 && w > h;
+      const legendTop = document.getElementById('scanLegend').getBoundingClientRect().top;
       project = scanProjection(
         bounds,
         w,
         h,
         compact ? 79 : w < 760 ? 147 : 120,
-        compact ? 54 : touch ? 190 : 104,
+        touch ? h - legendTop + 10 : compact ? 54 : 104,
       );
       canvas.width = base.width = w * dpr;
       canvas.height = base.height = h * dpr;

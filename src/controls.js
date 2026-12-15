@@ -37,12 +37,6 @@ export function bindControls({ camera, canPlay, toggleHack, toggleScan, shoot, s
   }
 
   if (hasTouchControls) {
-    document.getElementById('fire-button').addEventListener('pointerdown', (event) => {
-      event.preventDefault();
-      if (!canPlay()) return;
-      startMusicOnInteraction();
-      shoot();
-    });
     leftJoystick.addEventListener(
       'touchstart',
       (e) => {
@@ -102,6 +96,7 @@ export function bindControls({ camera, canPlay, toggleHack, toggleScan, shoot, s
           if (e.cancelable) e.preventDefault();
           lookingTouchId = null;
           resetStick(rightJoystick, lookingDirection);
+          if (e.type === 'touchend' && canPlay()) shoot();
         }
       }
     }

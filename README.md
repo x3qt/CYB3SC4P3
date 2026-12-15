@@ -18,7 +18,7 @@ pnpm install --frozen-lockfile
 pnpm dev
 ```
 
-Open the URL Vite prints in a WebGL 2 browser. Click the game to capture the mouse. Move with WASD, aim with the mouse, fire with left click, and press M to scan. F toggles Hack after the first key. On touchscreens, move with the left stick, aim with the right stick and tap Fire to shoot. Press a key or tap to skip the intro.
+Open the URL Vite prints in a WebGL 2 browser. Click the game to capture the mouse. Move with WASD, aim with the mouse, fire with left click, and press M to scan. F toggles Hack after the first key. On touchscreens, move with the left stick, aim with the right stick and release it to fire. Scan is beside the left stick and Hack is beside the right. Press a key or tap to skip the intro.
 
 Shoot cyan transports to charge your buffer. Follow the amber bearing to the vault, fire at full charge within 100 m and collect the key. Scan is a live north-up map. Teal dashes connect unlocked sectors, pink dots mark Watchdogs and violet circles show active Skimmer sweeps. Close Scan to resume firing.
 

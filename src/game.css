@@ -824,7 +824,7 @@ kbd:first-child {
 #scanLegend u {
   color: #bf86ff;
 }
-body:has(#scanOverlay:not([hidden])) :is(#message, #fire-button) {
+body:has(#scanOverlay:not([hidden])) #message {
   visibility: hidden;
 }
 body:has(#scanOverlay:not([hidden])) #arenaObjective::after {
@@ -874,29 +874,22 @@ body:has(#scanOverlay:not([hidden])) #arenaObjective::after {
 }
 .control-button {
   width: 62px;
-  height: 44px;
-  border-radius: 9px;
-  bottom: calc(var(--bottom) + 60px);
+  height: 62px;
+  bottom: calc(var(--bottom) + var(--stick) + 14px);
   padding: 0;
+  background: #154f5ada;
 }
 #map-button {
-  left: calc(50% - 31px);
+  left: calc(var(--edge) + var(--stick) / 2 - 31px);
 }
 #fly-button {
-  left: calc(50% - 31px);
-  bottom: var(--bottom);
+  right: calc(var(--edge) + var(--stick) / 2 - 31px);
   color: var(--violet);
   border-color: currentColor;
+  background: #322455da;
 }
 #fly-button.locked {
-  opacity: 0.6;
-}
-#fire-button {
-  bottom: calc(var(--bottom) + var(--stick) + 14px);
-  right: calc(var(--edge) + var(--stick) / 2 - 31px);
-  height: 62px;
-  border-radius: 50%;
-  background: #154f5ada;
+  opacity: 0.72;
 }
 .control-button.active,
 .control-button:active {
@@ -913,7 +906,7 @@ body:has(#scanOverlay:not([hidden])) #arenaObjective::after {
   width: max-content;
 }
 .touch #scanLegend {
-  bottom: calc(var(--bottom) + var(--stick) + 12px);
+  bottom: calc(var(--bottom) + var(--stick) + 86px);
 }
 @media (max-width: 900px) {
   #sector {
@@ -1011,14 +1004,11 @@ body:has(#scanOverlay:not([hidden])) #arenaObjective::after {
   #bearing {
     top: 32vh;
   }
-  #fly-button {
-    left: calc(var(--edge) + var(--stick) + 14px);
-  }
   #map-button {
-    left: var(--edge);
-    bottom: calc(var(--bottom) + var(--stick) + 12px);
+    left: calc(var(--edge) + var(--stick) + 14px);
+    bottom: var(--bottom);
   }
-  #fire-button {
+  #fly-button {
     right: calc(var(--edge) + var(--stick) + 14px);
     bottom: var(--bottom);
   }
@@ -1028,7 +1018,10 @@ body:has(#scanOverlay:not([hidden])) #arenaObjective::after {
     max-width: 38vw;
     font-size: 12px;
   }
-  .touch #scanLegend,
+  .touch #scanLegend {
+    bottom: calc(var(--bottom) + 74px);
+    font-size: 10px;
+  }
   #scanLegend {
     bottom: 22px;
     font-size: 10px;
