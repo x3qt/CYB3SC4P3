@@ -738,7 +738,7 @@
     let charge = 0;
     let displayedCharge = 0;
     function updateChargeMeter() {
-      const percent = Math.floor(charge);
+      const percent = charge > 0 ? Math.max(1, Math.floor(charge)) : 0;
       const label = "DECRYPT BUFFER " + percent + "%";
       if (chargeMeter.textContent !== label) chargeMeter.textContent = label;
       if (percent !== displayedCharge) {
@@ -754,7 +754,6 @@
         beacon.userData.base.material.color.setHex(color);
         beacon.userData.sweeps.forEach(sweep => sweep.material.color.setHex(color));
       }
-      updateArenaStatus();
     }
 
     let playerHealth = 100;
@@ -3095,7 +3094,6 @@ function raiseMoonAlert() {
     sun.visible = true;
     moonHeat = Math.max(moonHeat, keysCollected * 8);
   }
-  updateArenaStatus();
 }
 
 function glowMaterial(color, opacity) {
@@ -3810,6 +3808,10 @@ async function expandMap(targetX, targetZ) {
   isVictorious = true;
   updateReticleVisibility();
 
+  return syncNextSector(targetX, targetZ);
+}
+
+async function syncNextSector(targetX, targetZ) {
   const gameOverDiv = document.getElementById('gameOver');
   gameOverDiv.style.color = '#8cffe8';
   gameOverDiv.style.border = '1px solid #8cffe8';
@@ -3822,15 +3824,10 @@ async function expandMap(targetX, targetZ) {
     section = await loadMapSection(targetX, targetZ);
   } catch (error) {
     console.error("Failed to load new map section:", error);
-    isVictorious = false;
-    updateReticleVisibility();
     gameOverDiv.innerText = "SECTOR SYNC FAILED";
     gameOverDiv.style.color = '#ff8b99';
     gameOverDiv.style.borderColor = '#ff8b99';
-    offerMapRetry(() => {
-      gameOverDiv.style.display = 'none';
-      return expandMap(targetX, targetZ);
-    });
+    offerMapRetry(() => syncNextSector(targetX, targetZ));
     return;
   } finally {
     clearInterval(dots);
@@ -4518,8 +4515,6 @@ function updateTraffic() {
        flyButton.classList.toggle('active', active);
        if (!active) {
            camera.position.y = playerHeight;
-           pitch = 0;
-           camera.rotation.x = 0;
            clearBuildingHighlight();
        }
        updateReticleVisibility();
@@ -4538,7 +4533,6 @@ function updateTraffic() {
    function updateReticleVisibility() {
        const visible = gameplayReady && !isDead && !isVictorious && !birdViewActive;
        document.getElementById('reticle').style.display = visible ? 'block' : 'none';
-       updateArenaStatus();
    }
 
    document.addEventListener('keydown', (e) => {
@@ -4692,27 +4686,13 @@ function updatePlayer() {
   const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
   const right = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
   forward.y = 0; right.y = 0; forward.normalize(); right.normalize();
-  let deltaX = 0;
-  let deltaZ = 0;
-
-  if (movementDirection.lengthSq() > 0) {
-    const movement = forward.clone().multiplyScalar(movementDirection.y)
-      .addScaledVector(right, movementDirection.x).multiplyScalar(moveSpeed);
-    deltaX = movement.x;
-    deltaZ = movement.z;
-  } else {
-    if (keys['w']) { deltaX += forward.x * moveSpeed; deltaZ += forward.z * moveSpeed; }
-    if (keys['s']) { deltaX -= forward.x * moveSpeed; deltaZ -= forward.z * moveSpeed; }
-    if (keys['a']) { deltaX -= right.x * moveSpeed; deltaZ -= right.z * moveSpeed; }
-    if (keys['d']) { deltaX += right.x * moveSpeed; deltaZ += right.z * moveSpeed; }
-  }
-
+  const usingJoystick = movementDirection.lengthSq() > 0;
+  const x = usingJoystick ? movementDirection.x : Number(!!keys.d) - Number(!!keys.a);
+  const y = usingJoystick ? movementDirection.y : Number(!!keys.w) - Number(!!keys.s);
   const currentPos = camera.position.clone();
-  const nextPos = new THREE.Vector3(
-    currentPos.x + deltaX,
-    playerHeight,
-    currentPos.z + deltaZ
-  );
+  const nextPos = forward.multiplyScalar(y).addScaledVector(right, x)
+    .clampLength(0, 1).multiplyScalar(moveSpeed).add(currentPos);
+  nextPos.y = playerHeight;
   const resolvedPosition = checkBuildingCollisions(currentPos, nextPos, playerRadius);
 
   if (isFreeFly) {
