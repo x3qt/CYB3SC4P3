@@ -29,7 +29,7 @@ function rebuildRoadIndex(roads) {
   }
 }
 
-function chooseNewRoad(obj, distance) {
+function chooseNewRoad(obj, distance, sections) {
   const position = obj.position;
   const distanceSquared = distance * distance;
   const currentRoad = obj.userData.road;
@@ -47,7 +47,11 @@ function chooseNewRoad(obj, distance) {
       const cell = roadNodeCells.get(sectionKey(x, z));
       if (!cell) continue;
       for (const node of cell) {
-        if (node.road !== currentRoad && node.point.distanceToSquared(position) < distanceSquared) {
+        if (
+          node.road !== currentRoad &&
+          node.point.distanceToSquared(position) < distanceSquared &&
+          isOpenPosition(node.point, sections)
+        ) {
           candidates.push(node);
         }
       }
@@ -190,54 +194,51 @@ function findPathAroundBuilding(ped, targetPos, raycastBuildings) {
 
 function moveTransport(car, sections, carElevation) {
   const previous = car.position.clone();
-  let road = car.userData.road;
+  const data = car.userData;
+  const { road, currentIndex, dir } = data;
   if (!road || road.points.length < 2) return;
-  let idx = car.userData.currentIndex;
-  let dir = car.userData.dir;
 
-  car.position.add(car.userData.bounceVelocity);
-  car.userData.bounceVelocity.multiplyScalar(0.9);
+  car.position.add(data.bounceVelocity);
+  data.bounceVelocity.multiplyScalar(0.9);
+  car.position.y = carElevation;
 
-  let nextIdx = idx + dir;
-  if (nextIdx >= 0 && nextIdx < road.points.length) {
-    const target = road.points[nextIdx];
-    const moveDir = new THREE.Vector3().subVectors(target, car.position).normalize();
-    const distanceToTarget = car.position.distanceTo(target);
-    const step = Math.min(car.userData.speed, distanceToTarget);
-    car.position.add(moveDir.multiplyScalar(step));
-    car.rotation.y = Math.atan2(moveDir.x, moveDir.z) + Math.PI / 2;
-
-    if (distanceToTarget < 2) {
-      car.userData.currentIndex = nextIdx;
-    }
-  } else {
-    const candidate = chooseNewRoad(car, 15);
+  // currentIndex always identifies an open node. On a rejected step head
+  // back to that node before continuing along the road in reverse.
+  const nextIdx = data.returning ? currentIndex : currentIndex + dir;
+  const target = road.points[nextIdx];
+  if (!target) {
+    const candidate = chooseNewRoad(car, 15, sections);
     if (candidate) {
-      road = candidate.road;
-      car.userData.road = road;
-      car.userData.currentIndex = candidate.index;
-      car.userData.dir = candidate.dir;
+      data.road = candidate.road;
+      data.currentIndex = candidate.index;
+      data.dir = candidate.dir;
     } else {
-      car.userData.dir *= -1;
+      data.dir = -dir;
     }
-    nextIdx = car.userData.currentIndex + car.userData.dir;
-    if (nextIdx >= 0 && nextIdx < road.points.length) {
-      const target = road.points[nextIdx];
-      const moveDir = new THREE.Vector3().subVectors(target, car.position).normalize();
-      car.rotation.y = Math.atan2(moveDir.x, moveDir.z) + Math.PI / 2;
+    if (!isOpenPosition(car.position, sections)) {
+      car.position.copy(previous);
+      data.bounceVelocity.set(0, 0, 0);
     }
+    return;
   }
 
-  // A bounding rectangle includes unopened sectors at the corners of the route.
+  const delta = new THREE.Vector3().subVectors(target, car.position);
+  const distance = delta.length();
+  if (distance > 0) car.rotation.y = Math.atan2(delta.x, delta.z) + Math.PI / 2;
+  if (distance <= data.speed) car.position.copy(target);
+  else car.position.addScaledVector(delta, data.speed / distance);
+  car.position.y = carElevation;
+
   if (!isOpenPosition(car.position, sections)) {
     car.position.copy(previous);
-    car.userData.bounceVelocity.set(0, 0, 0);
-    car.userData.dir *= -1;
-    // Return to the last road node before choosing another segment.
-    if (nextIdx >= 0 && nextIdx < road.points.length) car.userData.currentIndex = nextIdx;
+    data.bounceVelocity.set(0, 0, 0);
+    if (!data.returning) data.dir = -dir;
+    data.returning = true;
     car.rotation.y += Math.PI;
+  } else if (distance <= data.speed) {
+    data.currentIndex = nextIdx;
+    data.returning = false;
   }
-  car.position.y = carElevation;
 }
 
 export { getSpawnRoads, rebuildRoadIndex, findPathAroundBuilding, moveTransport };

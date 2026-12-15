@@ -26,9 +26,23 @@ export function bindControls({ camera, canPlay, toggleHack, toggleScan, shoot, s
     const normalizedDistance = Math.min(distance / maxDistance, 1);
     const angle = Math.atan2(dy, dx);
     directionObj.set(Math.cos(angle) * normalizedDistance, -Math.sin(angle) * normalizedDistance);
+    joystick.style.setProperty('--dx', directionObj.x * maxDistance * 0.57 + 'px');
+    joystick.style.setProperty('--dy', -directionObj.y * maxDistance * 0.57 + 'px');
+  }
+
+  function resetStick(stick, direction) {
+    direction.set(0, 0);
+    stick.style.removeProperty('--dx');
+    stick.style.removeProperty('--dy');
   }
 
   if (hasTouchControls) {
+    document.getElementById('fire-button').addEventListener('pointerdown', (event) => {
+      event.preventDefault();
+      if (!canPlay()) return;
+      startMusicOnInteraction();
+      shoot();
+    });
     leftJoystick.addEventListener(
       'touchstart',
       (e) => {
@@ -82,13 +96,12 @@ export function bindControls({ camera, canPlay, toggleHack, toggleScan, shoot, s
         if (touch.identifier === movementTouchId) {
           if (e.cancelable) e.preventDefault();
           movementTouchId = null;
-          movementDirection.set(0, 0);
+          resetStick(leftJoystick, movementDirection);
         }
         if (touch.identifier === lookingTouchId) {
           if (e.cancelable) e.preventDefault();
           lookingTouchId = null;
-          lookingDirection.set(0, 0);
-          if (e.type === 'touchend' && canPlay()) shoot();
+          resetStick(rightJoystick, lookingDirection);
         }
       }
     }
@@ -127,6 +140,10 @@ export function bindControls({ camera, canPlay, toggleHack, toggleScan, shoot, s
   const keys = {};
 
   const rotationSpeed = 0.001;
+  document.addEventListener('pointerlockchange', () => {
+    const message = document.getElementById('message');
+    if (message.hasAttribute('data-onboarding')) message.style.opacity = '0';
+  });
   window.addEventListener('mousedown', (e) => {
     if (!canPlay() || e.button !== 0 || document.pointerLockElement !== document.body) return;
     shoot();
@@ -153,8 +170,8 @@ export function bindControls({ camera, canPlay, toggleHack, toggleScan, shoot, s
   });
   window.addEventListener('blur', () => {
     for (const key of Object.keys(keys)) keys[key] = false;
-    movementDirection.set(0, 0);
-    lookingDirection.set(0, 0);
+    resetStick(leftJoystick, movementDirection);
+    resetStick(rightJoystick, lookingDirection);
     movementTouchId = null;
     lookingTouchId = null;
   });

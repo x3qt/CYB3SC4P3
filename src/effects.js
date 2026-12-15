@@ -1,3 +1,4 @@
+import { wallHeight } from './grid.js';
 import * as THREE from 'three';
 const keyPickupRadius = 5;
 const vaultBeaconColor = 0xff914c;
@@ -122,6 +123,7 @@ function updateDroppedKey(droppedKey, elapsed) {
   const wave = Math.sin(effect.age * 4);
   effect.glyph.position.y = 3.4 + 0.45 * wave;
   effect.glyph.rotation.y += elapsed * 1.85;
+  effect.glyph.scale.setScalar(Math.max(0.001, THREE.MathUtils.smoothstep(effect.age, 0.16, 0.35)));
   effect.ring.material.opacity = 0.6 + wave * 0.2;
 }
 
@@ -214,3 +216,114 @@ export {
   createMoonBlast,
   updateMoonBlast,
 };
+
+const wallParticleColor = 0x78baff;
+const wallParticleDensity = 4;
+export function createWallParticles(wall, direction) {
+  const spacing = 5;
+  const particleCountBase =
+    direction === 'x'
+      ? Math.floor(wall.geometry.parameters.width / spacing)
+      : Math.floor(wall.geometry.parameters.depth / spacing);
+  const particleCount = Math.max(0, Math.floor(particleCountBase * wallParticleDensity));
+
+  if (particleCount <= 0) {
+    console.warn(
+      `Skipping particle system for wall with ${direction === 'x' ? 'width' : 'depth'} ${direction === 'x' ? wall.geometry.parameters.width : wall.geometry.parameters.depth}`,
+    );
+    return;
+  }
+
+  const positions = new Float32Array(particleCount * 3);
+  const speeds = new Float32Array(particleCount);
+  const baseYs = new Float32Array(particleCount);
+
+  for (let i = 0; i < particleCount; i++) {
+    let x, z;
+    if (direction === 'x') {
+      x = wall.position.x - wall.geometry.parameters.width / 2 + (i % particleCountBase) * spacing;
+      z = wall.position.z;
+    } else {
+      x = wall.position.x;
+      z = wall.position.z - wall.geometry.parameters.depth / 2 + (i % particleCountBase) * spacing;
+    }
+    const y = Math.random() * wallHeight * 0.3;
+    positions[i * 3] = x;
+    positions[i * 3 + 1] = y;
+    positions[i * 3 + 2] = z;
+    speeds[i] = 1 + Math.random() * 2;
+    baseYs[i] = y;
+  }
+
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  const material = new THREE.PointsMaterial({
+    color: wallParticleColor,
+    size: 0.5,
+    transparent: true,
+    depthWrite: false,
+  });
+
+  const particleSystem = new THREE.Points(geometry, material);
+  particleSystem.userData = { speeds, baseYs, direction, wall: wall };
+  return particleSystem;
+}
+
+export function updateWallParticles(system, viewpoint, elapsed) {
+  const { speeds, baseYs, wall } = system.userData;
+  const distance = wall.userData.box.distanceToPoint(viewpoint);
+  system.material.opacity = Math.max(0.2, 0.8 * (1 - distance / 200));
+  const position = system.geometry.attributes.position;
+  for (let i = 0; i < position.count; i++) {
+    const y = position.getY(i) + speeds[i] * elapsed * 60;
+    position.setY(i, y > wallHeight ? baseYs[i] : y);
+  }
+  position.needsUpdate = true;
+}
+
+// A burst stays in a single draw. The same fragments can scatter from a hit
+// or spiral upwards during departure.
+export function packetBurst(color, size, ascending = false) {
+  const count = ascending ? 210 : 66;
+  const geometry = new THREE.BufferGeometry();
+  const random = new Float32Array(count * 3);
+  for (let i = 0; i < random.length; i++) random[i] = Math.random();
+  geometry.setAttribute('position', new THREE.BufferAttribute(random, 3));
+  const material = new THREE.ShaderMaterial({
+    transparent: true,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    uniforms: {
+      age: { value: 0 },
+      tint: { value: new THREE.Color(color).convertLinearToSRGB() },
+      size: { value: size },
+      lift: { value: ascending },
+    },
+    vertexShader: `
+    uniform float age,size;
+    uniform bool lift;
+    varying float alpha;
+    void main(){
+      float t=clamp(age*1.25-position.y*.25,0.,1.);
+      float angle=position.x*6.283+(lift?3.*t:0.);
+      float radius=(.12+position.z)*(lift?1.-t:1.-pow(1.-t,3.))*size;
+      float y=lift?95.*t*t+position.y*4.:size*(position.y*2.2*t-t*t);
+      vec3 p=vec3(radius*cos(angle),max(-1.6,y),radius*sin(angle));
+      vec4 mv=modelViewMatrix*vec4(p,1.);
+      gl_Position=projectionMatrix*mv;
+      gl_PointSize=clamp((lift?165.:95.)*(.6+position.z)/max(.2,-mv.z),1.,21.);
+      alpha=smoothstep(.0,.08,t)*(1.-smoothstep(.34,1.,t));
+    }`,
+    fragmentShader: `
+    uniform vec3 tint;
+    varying float alpha;
+    void main(){
+      vec2 p=abs(gl_PointCoord-.5);
+      float d=max(p.x,p.y*.53);
+      gl_FragColor=vec4(tint+.2,alpha*(1.-smoothstep(.1,.32,d)));
+    }`,
+  });
+  const cloud = new THREE.Points(geometry, material);
+  cloud.frustumCulled = false;
+  return cloud;
+}

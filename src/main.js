@@ -1,48 +1,96 @@
+import {
+  createSupervisor,
+  isModelAsset,
+  createWatchdog,
+  poseWatchdog,
+  poseAircraft,
+  poseTransport,
+} from './models.js';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+import {
+  createSky,
+  orientDistrict,
+  updateDistrict,
+  pavement,
+  beginPulse,
+  setSectorStyle,
+  decryptSector,
+  setXRay,
+  openIce,
+} from './district.js';
 import { bindControls } from './controls.js';
 import {
-  keyPickupRadius,
-  vaultBeaconColor,
+  packetBurst,
+  createWallParticles,
+  updateWallParticles,
   moonStrikeRadius,
-  createVaultBeacon,
-  glowMaterial,
-  createEscapeBeam,
   updateEscapeBeam,
-  createDroppedKey,
   updateDroppedKey,
   createMoonBlast,
   updateMoonBlast,
 } from './effects.js';
 import { createSectorSync } from './transition.js';
 import * as THREE from 'three';
-import {
-  sectionKey,
-  sectionBounds,
-  sectionDirections,
-  wallHeight,
-  isPointInSection,
-  isOpenPosition,
-} from './grid.js';
+import { sectionKey, sectionBounds, sectionDirections, wallHeight, isPointInSection } from './grid.js';
 import { createCollisionIndex, buildCollisionEdges } from './collision.js';
 import { createMapLoader, generateMapData } from './maps.js';
-import { createSitePlanner, nearestRoadPoint } from './sites.js';
-import { getSpawnRoads, rebuildRoadIndex, findPathAroundBuilding, moveTransport } from './navigation.js';
+import { createSitePlanner } from './sites.js';
+import { getSpawnRoads, rebuildRoadIndex, findPathAroundBuilding } from './navigation.js';
 import { createAudio } from './audio.js';
+import { movementDelta, drainBuffer, simulationStep } from './player.js';
 import {
-  movementDelta,
-  drainBuffer,
-  bufferPercent,
-  simulationStep,
-  hackBufferDrain,
-  movingHackBufferDrain,
-} from './player.js';
+  playerHeight,
+  playerRadius,
+  fullCharge,
+  cyberpunkColors,
+  pedestrianAlertDistance,
+  arenaRoute,
+  supervisorUnlockKeys,
+  escapeRadius,
+} from './config.js';
+import { createHud } from './hud.js';
+import { createTraffic } from './traffic.js';
+import { createSurveillance } from './surveillance.js';
+import { createExtraction } from './extraction.js';
+import { createProgression } from './progression.js';
+const state = {
+  cars: [],
+  pedestrians: [],
+  neonAds: [],
+  airplanes: [],
+  buildings: [],
+  roads: [],
+  charge: 0,
+  isDead: false,
+  syncing: false,
+  huntingPedestrians: 0,
+  sightedEnforcers: 0,
+  transportSupplyTimer: 0,
+  activeSection: null,
+  gameplayReady: false,
+
+  keysCollected: 0,
+  dataVault: null,
+  droppedKey: null,
+  extractionSite: null,
+  escapeBeam: null,
+  escaped: false,
+  extractionSequence: null,
+  moonHeat: 0,
+  moonStrikeProgress: 0,
+  moonAttack: null,
+  birdViewActive: false,
+  hackActive: false,
+  hackMoving: false,
+};
+
 const { rebuildBuildingIndex, buildingsInBounds, raycastBuildings, isSpawnClear, checkBuildingCollisions } =
   createCollisionIndex();
+const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x040348);
 const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 10000);
 camera.rotation.order = 'YXZ';
-const playerHeight = 4;
-const playerRadius = 0.25;
 // Replaced by the off-road spawn after the first sector loads.
 camera.position.set(0, playerHeight, 0);
 const birdCamera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 10000);
@@ -57,106 +105,54 @@ directionalLight.position.set(100, 100, 100);
 const ambientLight = new THREE.AmbientLight(0x808080, Math.PI);
 
 const groundGeometry = new THREE.PlaneGeometry(1, 1);
-const groundMaterial = new THREE.MeshPhongMaterial({ color: 0x080808, side: THREE.DoubleSide });
+const groundMaterial = pavement();
+scene.add(createSky());
 const ground = new THREE.Mesh(groundGeometry, groundMaterial);
 ground.rotation.x = -Math.PI / 2;
 
-const sunGeometry = new THREE.SphereGeometry(25, 25, 25);
-const sunMaterial = new THREE.MeshPhongMaterial({
-  color: 0xff0000,
-  emissive: 0xff0000,
-  emissiveIntensity: 5,
-});
-const sun = new THREE.Mesh(sunGeometry, sunMaterial);
+const sun = createSupervisor();
 sun.position.set(0, 1000, 0);
 sun.visible = false;
 
-const fullCharge = 100;
 const transportCharge = 5;
-const keyBufferReward = 15;
 
-let cars = [];
-let pedestrians = [];
-let neonAds = [];
-let explosions = [];
-let airplanes = [];
-let cityBounds = new THREE.Box3();
+const explosions = [];
+const passages = [];
+
+const cityBounds = new THREE.Box3();
 let wallParticleSystems = [];
 let walls = [];
-let buildings = [];
-let roads = [];
+
 const sections = new Map();
 const liveBuildings = new Map();
 
-const chargeMeter = document.getElementById('chargeMeter');
-const resourceFlashTimeouts = new WeakMap();
-let charge = 0;
-let displayedCharge = 0;
-function updateChargeMeter() {
-  const percent = bufferPercent(charge);
-  const label = 'DECRYPT BUFFER ' + percent + '%';
-  if (chargeMeter.textContent !== label) chargeMeter.textContent = label;
-  if (percent !== displayedCharge) {
-    flashResourceMeter(chargeMeter, percent > displayedCharge ? 'restored' : 'damaged');
-    displayedCharge = percent;
-  }
-  if (dataVault) {
-    const armed = charge >= fullCharge;
-    const { core, beacon } = dataVault.userData;
-    const color = armed ? vaultReadyColor : vaultBeaconColor;
-    core.material.color.setHex(color);
-    beacon.userData.shell.material.color.setHex(color);
-    beacon.userData.base.material.color.setHex(color);
-    beacon.userData.sweeps.forEach((sweep) => sweep.material.color.setHex(color));
-  }
-}
-
 let playerHealth = 100;
-let isDead = false;
-let syncing = false;
-let huntingPedestrians = 0;
-let sightedEnforcers = 0;
-const pedestrianElevation = 2.25;
-const carElevation = 0.0;
-const healthDisplay = document.getElementById('health');
 
-const carGeometry = new THREE.BoxGeometry(9, 4.5, 3);
+const pedestrianElevation = 2.25;
+
+const carGeometry = new RoundedBoxGeometry(9, 4.5, 3, 1, 0.52);
 carGeometry.translate(0, 4.5 / 2, 0);
 
-const pedTorsoGeometry = new THREE.CylinderGeometry(0.6, 0.8, 2.5, 8);
-pedTorsoGeometry.translate(0, 1.25, 0);
-const pedHeadGeometry = new THREE.SphereGeometry(0.5, 12, 12);
-const pedArmUpperGeometry = new THREE.CylinderGeometry(0.25, 0.25, 1.25, 8);
-const pedArmLowerGeometry = new THREE.CylinderGeometry(0.2, 0.2, 1.25, 8);
-const pedLegUpperGeometry = new THREE.CylinderGeometry(0.35, 0.35, 1.5, 8);
-const pedLegLowerGeometry = new THREE.CylinderGeometry(0.3, 0.3, 1.5, 8);
-const pedEyeGeometry = new THREE.SphereGeometry(0.1, 8, 8);
-
-const cyberpunkColors = [0xff0066, 0x00ffcc, 0x6600ff, 0xff6600, 0x00ff00];
 const { loadMapSection, buildMapSection } = createMapLoader({
   disposeObjects,
   cyberpunkColors,
   useGeneratedMap: location.protocol === 'file:',
 });
-const wallParticleColor = 0xffff99;
-
-const airplaneGeometry = new THREE.BoxGeometry(4, 2, 10);
-const airplaneMaterial = new THREE.MeshPhongMaterial({
-  color: 0xff00ff,
-  emissive: 0xff00ff,
-  emissiveIntensity: 0.9,
-});
 
 const corporations = [
-  { name: 'Veyrspan Data', color: 0x799aff },
-  { name: 'Nullglass Exchange', color: 0xff78d3 },
-  { name: 'Cindervane Logic', color: 0x84df93 },
-  { name: 'Sablevector Relay', color: 0x8ce3ff },
-  { name: 'Korrivex Transit', color: 0xa4a6f7 },
-  { name: 'Nacreline Storage', color: 0xe5f2ff },
-  { name: 'Duskframe Works', color: 0xdb96bc },
-  { name: 'Virelock Security', color: 0x75c0ec },
-  { name: 'Vespercoil Networks', color: 0xc3e89c },
+  { name: 'Veyrspan Data', glyph: 'M1 4H9L16 18L23 4H31L16 31Z M13 4H19L16 10Z', color: 0x799aff },
+  { name: 'Nullglass Exchange', glyph: 'M2 5H8L23 20V5H30V28H24L9 13V28H2Z', color: 0xff78d3 },
+  {
+    name: 'Cindervane Logic',
+    glyph: 'M16 1L30 9L24 13L16 9L9 13V20L16 24L24 20L30 24L16 32L2 24V9Z',
+    color: 0x84df93,
+  },
+  { name: 'Sablevector Relay', glyph: 'M3 3H30L24 10H12L30 23L24 30H2L7 23H18L1 10Z', color: 0x8ce3ff },
+  { name: 'Korrivex Transit', glyph: 'M3 2H10V14L21 2H30L17 16L30 30H21L10 19V30H3Z', color: 0xa4a6f7 },
+  { name: 'Nacreline Storage', glyph: 'M1 16L16 1L31 16L16 31Z M10 16L16 10L22 16L16 22Z', color: 0xe5f2ff },
+  { name: 'Duskframe Works', glyph: 'M2 3H19L30 14V19L19 30H2Z M10 10V23H16L22 16L16 10Z', color: 0xdb96bc },
+  { name: 'Virelock Security', glyph: 'M1 4H8L16 21L24 4H31L19 29H13Z M14 4H18V13H14Z', color: 0x75c0ec },
+  { name: 'Vespercoil Networks', glyph: 'M2 3H30L25 10H7Z M9 13H23L16 30Z', color: 0xc3e89c },
 ];
 
 const playerShotRange = 1000;
@@ -169,44 +165,13 @@ const pedLaserOriginY = 1.5;
 const pedLaserOriginZ = 0;
 
 const moveSpeed = 1.0;
-const numCars = 32;
-const transportSupplyInterval = 2.5;
-const transportLowWatermark = 4;
-const transportRefillTarget = 6;
-let transportSupplyTimer = transportSupplyInterval;
-const numAirplanes = 9;
-const carSpeed = 1.0;
-const airplaneSpeed = 0.3;
-const airplaneAltitude = 300;
-const patrolAltitude = 88;
-const skimmerPatrolSpeed = 30;
-const skimmerPursuitSpeed = 48;
-const skimmerFollowDistance = 40;
-const extractionSkimmerCount = 3;
-const patrolScanRadius = 138;
-const patrolAlertRadius = 180;
-const patrolRadioRadius = 145;
-const patrolScanInterval = 0.15;
-const patrolAcquireTime = 0.45;
-const patrolLoseTime = 0.75;
-const patrolLinkedLoseTime = 1.2;
-const patrolReacquireDelay = 3;
-const patrolLinkLimit = 6;
-const patrolSweepColor = 0x965eff;
-const patrolTraceColor = 0xe69aff;
-const enforcerTraceColor = 0xffc078;
+
 const pedestrianSpeed = 0.22;
 const angryPedestrianSpeed = 0.4;
-const pedestrianAlertDistance = 120;
-const enforcerSpotDistance = 38;
-const enforcerSightInterval = 0.2;
-const enforcerTrailTime = 6;
-const enforcerSearchTime = 4;
 const extractionSteeringInterval = 0.15;
 const pedestrianShootingInterval = 60;
 const pedestrianShootingRange = 120;
 const enableWallAnimation = true;
-const wallParticleDensity = 4;
 
 function spawnNeonAdsByBuildings(section) {
   if (!section.vaultSite || section.holoAds.length > 0) return;
@@ -242,15 +207,21 @@ function spawnNeonAdsByBuildings(section) {
   context.shadowBlur = 0;
   context.fillStyle = 'rgba(255, 255, 255, .095)';
   for (let y = 44; y < 216; y += 9) context.fillRect(35, y, 954, 2);
-  context.font = '700 79px monospace';
+  context.save();
+  context.translate(66, 66);
+  context.scale(3.8, 3.8);
+  context.fillStyle = '#fff';
+  context.fill(new Path2D(section.corporation.glyph), 'evenodd');
+  context.restore();
+  context.font = '900 76px system-ui';
   context.textAlign = 'center';
   context.textBaseline = 'middle';
   context.shadowBlur = 32;
   context.fillStyle = 'rgba(255, 255, 255, .65)';
-  context.fillText(name.toUpperCase(), canvas.width / 2, canvas.height / 2, 912);
+  context.fillText(name.toUpperCase(), 578, canvas.height / 2, 757);
   context.shadowBlur = 8;
   context.fillStyle = '#fff';
-  context.fillText(name.toUpperCase(), canvas.width / 2, canvas.height / 2, 912);
+  context.fillText(name.toUpperCase(), 578, canvas.height / 2, 757);
   section.holoTexture = new THREE.CanvasTexture(canvas);
   section.holoTexture.colorSpace = THREE.SRGBColorSpace;
   const geometry = new THREE.PlaneGeometry(1, 1);
@@ -278,55 +249,15 @@ function spawnNeonAdsByBuildings(section) {
     sign.userData = { material, restY: sign.position.y, phase: Math.random() * Math.PI * 2 };
     section.group.add(sign);
     section.holoAds.push(sign);
-    neonAds.push(sign);
+    state.neonAds.push(sign);
   }
 }
 
-let activeSection;
 let sceneLoaded = false;
-let gameplayReady = false;
-const arenaRoute = [
-  { x: 0, z: 0 },
-  { x: 0, z: -1 },
-  { x: -1, z: -1 },
-  { x: -1, z: 0 },
-  { x: -1, z: 1 },
-  { x: 0, z: 1 },
-  { x: 1, z: 1 },
-  { x: 1, z: 0 },
-  { x: 1, z: -1 },
-];
-const sectorCues = [
-  'Nine encryption keys. One way out. Open Scan to find the first vault.',
-  'Watchdogs online. Break their trace around a corner.',
-  'Skimmer online. Stay out of the violet sweep or it will relay your position to Watchdogs.',
-  'Supervisor online. On lock, sprint out of the red ring.',
-  'Skimmer closing on the vault. Spend buffer on Hack and breach transports to top it back up.',
-  'Open Scan and follow the teal dashes through ICE. Ground traces carry across.',
-  'Vault approach under sweep. Crack it in a gap, then move in for the key.',
-  'Supervisor Heat rising. Keep moving between locks and use cover to break traces.',
-  'Last vault. Crack it, grab the key, then get ready to run.',
-];
-const skimmerUnlockKeys = 2;
-const supervisorUnlockKeys = 3;
-const vaultRange = 100;
-const vaultReadyColor = 0xffed80;
-const escapeRadius = 15;
-const extractionBurstTime = 0.25;
-const extractionDepartureTime = 0.76;
+
 const extractionStrikeRadius = 38;
-const arenaStatus = document.getElementById('arenaStatus');
-const arenaObjective = document.getElementById('arenaObjective');
-const hackStatus = document.getElementById('hackStatus');
-const moonStatus = document.getElementById('moonStatus');
 const supervisorLockAlert = document.getElementById('supervisorLockAlert');
-const patrolStatus = document.getElementById('patrolStatus');
-const enforcerStatus = document.getElementById('enforcerStatus');
-const scanOverlay = document.getElementById('scanOverlay');
-const scanHeading = document.getElementById('scanHeading');
-const scanTarget = document.getElementById('scanTarget');
-const scanSectors = document.getElementById('scanSectors');
-let scanPassages;
+
 const { blocksObjectiveSite, siteClear, streetObjective, findOffRoadSpawn } = createSitePlanner({
   playerRadius,
   playerHeight,
@@ -334,24 +265,12 @@ const { blocksObjectiveSite, siteClear, streetObjective, findOffRoadSpawn } = cr
   buildingsInBounds,
   checkBuildingCollisions,
 });
-let keysCollected = 0;
-let dataVault = null;
-let droppedKey = null;
-let extractionSite;
-let escapeBeam = null;
-let extractionSweepTimer = 0;
-let escaped = false;
-let extractionSequence = null;
-let moonHeat = 0;
-let moonStrikeProgress = 0;
-let moonAttack = null;
+
 let firstMoonLock = true;
 let moonRing;
 let moonBlast;
-let messageTimeout;
-const openingStageDuration = 3000;
-const interceptionDuration = 5000;
-const objectiveMessageDuration = 12000;
+const openingStageDuration = 1600;
+const interceptionDuration = 1600;
 const interceptionHints = [
   'Crack open a data transport for 5% Decrypt Buffer and 2% Link Integrity.',
   'Work the curb. Traffic hits cost Link Integrity.',
@@ -372,15 +291,8 @@ const openingBackdrop = document.getElementById('openingBackdrop');
 const introDiv = document.getElementById('intro');
 const interceptHint = document.getElementById('interceptHint');
 const retryMapButton = document.getElementById('retry-map');
-const breachOverlay = document.getElementById('breachOverlay');
-const extractionReport = document.getElementById('extractionReport');
-const extractionFlash = document.getElementById('extractionFlash');
 const mapAttribution = document.getElementById('mapAttribution');
 let hintIndex = Math.floor(Math.random() * interceptionHints.length);
-let breachOverlayTimeout;
-let vaultBurst;
-let decryptionWave;
-const buildingsWithHackedMesh = new Set();
 
 function startLoadingDots(container, label) {
   let dots = 3;
@@ -408,10 +320,10 @@ function disposeObjects(objects) {
   for (const object of objects) {
     if (object.parent) object.parent.remove(object);
     object.traverse((child) => {
-      if (child.geometry && child.geometry !== carGeometry && child.geometry !== airplaneGeometry) {
+      if (child.geometry && child.geometry !== carGeometry && !isModelAsset(child.geometry)) {
         geometries.add(child.geometry);
       }
-      if (child.material && child.material !== wallMaterial && child.material !== airplaneMaterial) {
+      if (child.material && child.material !== wallMaterial) {
         materials.add(child.material);
       }
     });
@@ -420,121 +332,14 @@ function disposeObjects(objects) {
   for (const material of materials) material.dispose();
 }
 
-function addParticleSystemToWall(wall, direction) {
-  if (!enableWallAnimation) return;
-  const spacing = 5;
-  const particleCountBase =
-    direction === 'x'
-      ? Math.floor(wall.geometry.parameters.width / spacing)
-      : Math.floor(wall.geometry.parameters.depth / spacing);
-  const particleCount = Math.max(0, Math.floor(particleCountBase * wallParticleDensity * 1));
-
-  if (particleCount <= 0) {
-    console.warn(
-      `Skipping particle system for wall with ${direction === 'x' ? 'width' : 'depth'} ${direction === 'x' ? wall.geometry.parameters.width : wall.geometry.parameters.depth}`,
-    );
-    return;
-  }
-
-  const positions = new Float32Array(particleCount * 3);
-  const speeds = new Float32Array(particleCount);
-  const baseYs = new Float32Array(particleCount);
-
-  for (let i = 0; i < particleCount; i++) {
-    let x, z;
-    if (direction === 'x') {
-      x = wall.position.x - wall.geometry.parameters.width / 2 + (i % particleCountBase) * spacing;
-      z = wall.position.z;
-    } else {
-      x = wall.position.x;
-      z = wall.position.z - wall.geometry.parameters.depth / 2 + (i % particleCountBase) * spacing;
-    }
-    const y = Math.random() * wallHeight * 0.3;
-    positions[i * 3] = x;
-    positions[i * 3 + 1] = y;
-    positions[i * 3 + 2] = z;
-    speeds[i] = 1 + Math.random() * 2;
-    baseYs[i] = y;
-  }
-
-  const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-  const material = new THREE.PointsMaterial({
-    color: wallParticleColor,
-    size: 0.5,
-    transparent: false,
-  });
-
-  const particleSystem = new THREE.Points(geometry, material);
-  particleSystem.userData = { speeds, baseYs, direction, wall: wall };
-  scene.add(particleSystem);
-  wallParticleSystems.push(particleSystem);
-}
-
 const wallThickness = 5;
 const wallBuffer = 10;
 const wallMaterial = new THREE.MeshBasicMaterial({ visible: false });
 
-function appendGroundStrip(positions, x, z, endX, endZ, width, y) {
-  const length = Math.hypot(endX - x, endZ - z);
-  if (length === 0) return;
-  const dx = (((endZ - z) / length) * width) / 2;
-  const dz = (((x - endX) / length) * width) / 2;
-  positions.push(
-    x + dx,
-    y,
-    z + dz,
-    x - dx,
-    y,
-    z - dz,
-    endX + dx,
-    y,
-    endZ + dz,
-    endX + dx,
-    y,
-    endZ + dz,
-    x - dx,
-    y,
-    z - dz,
-    endX - dx,
-    y,
-    endZ - dz,
-  );
-}
-
-function groundOverlay(positions, color, depthTest = true) {
-  const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(positions), 3));
-  return new THREE.Mesh(
-    geometry,
-    new THREE.MeshBasicMaterial({
-      color,
-      side: THREE.DoubleSide,
-      depthTest,
-      depthWrite: false,
-    }),
-  );
-}
-
-function appendOpenPassage(positions, box, offset) {
-  if (offset.z > 0) {
-    for (let x = box.min.x; x < box.max.x; x += 50) {
-      appendGroundStrip(positions, x, box.max.z, Math.min(x + 34, box.max.x), box.max.z, 8, 0.2);
-    }
-  } else if (offset.x > 0) {
-    for (let z = box.min.z; z < box.max.z; z += 50) {
-      appendGroundStrip(positions, box.min.x, z, box.min.x, Math.min(z + 34, box.max.z), 8, 0.2);
-    }
-  }
-}
-
 function rebuildSectionWalls() {
   disposeObjects([...walls, ...wallParticleSystems]);
-  if (scanPassages) disposeObjects([scanPassages]);
-  scanPassages = null;
   walls = [];
   wallParticleSystems = [];
-  const passages = [];
 
   cityBounds.makeEmpty();
   for (const section of sections.values()) {
@@ -544,7 +349,6 @@ function rebuildSectionWalls() {
     const size = box.getSize(new THREE.Vector3());
     for (const [direction, offset] of Object.entries(sectionDirections)) {
       if (sections.has(sectionKey(x + offset.x, z + offset.z))) {
-        appendOpenPassage(passages, box, offset);
         continue;
       }
 
@@ -575,16 +379,14 @@ function rebuildSectionWalls() {
       };
       scene.add(wall);
       walls.push(wall);
-      addParticleSystemToWall(wall, alongX ? 'x' : 'z');
+      if (enableWallAnimation) {
+        const particles = createWallParticles(wall, alongX ? 'x' : 'z');
+        if (particles) {
+          scene.add(particles);
+          wallParticleSystems.push(particles);
+        }
+      }
     }
-  }
-
-  if (passages.length > 0) {
-    scanPassages = groundOverlay(passages, 0x4affc4, false);
-    scanPassages.visible = false;
-    scanPassages.renderOrder = 1;
-    scanPassages.material.transparent = true;
-    scene.add(scanPassages);
   }
 
   const center = cityBounds.getCenter(new THREE.Vector3());
@@ -594,9 +396,9 @@ function rebuildSectionWalls() {
   ground.scale.set(size.x + margin, size.z + margin, 1);
 
   const residentSections = Array.from(sections.values());
-  buildings = [...new Set(residentSections.flatMap((section) => section.buildings)), ...walls];
-  roads = residentSections.flatMap((section) => section.roads);
-  rebuildBuildingIndex(buildings);
+  state.buildings = [...new Set(residentSections.flatMap((section) => section.buildings)), ...walls];
+  state.roads = residentSections.flatMap((section) => section.roads);
+  rebuildBuildingIndex(state.buildings);
 }
 
 function retainSectionBuildings(section) {
@@ -618,8 +420,8 @@ function retainSectionBuildings(section) {
 
 function releaseSection(section) {
   const removed = [section.group];
-  removeHackedBuildingMesh(section);
-  neonAds = neonAds.filter((ad) => !section.holoAds.includes(ad));
+
+  state.neonAds = state.neonAds.filter((ad) => !section.holoAds.includes(ad));
   section.holoTexture?.dispose();
   section.scanLabel.remove();
   for (const building of section.buildings) {
@@ -636,10 +438,11 @@ function releaseSection(section) {
 }
 
 function activateSection(section) {
-  if (extractionSite?.point) {
+  if (state.extractionSite?.point) {
     // Keep the original spawn clear when another sector includes overlapping geometry.
     section.buildings = section.buildings.filter((building) => {
-      if (!blocksObjectiveSite(building, extractionSite.point, extractionSite.radius)) return true;
+      if (!blocksObjectiveSite(building, state.extractionSite.point, state.extractionSite.radius))
+        return true;
       disposeObjects([building]);
       return false;
     });
@@ -651,11 +454,12 @@ function activateSection(section) {
   const routeIndex = arenaRoute.findIndex((tile) => tile.x === section.x && tile.z === section.z);
   section.routeIndex = routeIndex;
   section.corporation = corporations[routeIndex];
+  setSectorStyle(section);
   section.holoAds = [];
   section.scanLabel = document.createElement('div');
   section.scanLabel.className = 'scanSectorLabel';
   section.scanLabel.textContent = section.corporation.name;
-  scanSectors.appendChild(section.scanLabel);
+  hud.scanSectors.appendChild(section.scanLabel);
   sections.set(sectionId, section);
   scene.add(section.group);
   for (const [key, previous] of sections) {
@@ -664,7 +468,7 @@ function activateSection(section) {
       sections.delete(key);
     }
   }
-  activeSection = section;
+  state.activeSection = section;
   mapAttribution.hidden = ![...sections.values()].some((tile) => tile.fromOpenStreetMap);
   rebuildSectionWalls();
 
@@ -684,19 +488,18 @@ function activateSection(section) {
       ],
     };
     section.roads.push(route);
-    roads.push(route);
+    state.roads.push(route);
     section.spawnRoads = getSpawnRoads(section);
   }
-  rebuildRoadIndex(roads);
+  rebuildRoadIndex(state.roads);
 }
 
 function spawnSectionTraffic(section) {
-  transportSupplyTimer = transportSupplyInterval;
-  spawnCars(section);
-  if (activeSection.routeIndex > 0) spawnPedestrians(section);
+  traffic.spawnCars(section);
+  if (state.activeSection.routeIndex > 0) spawnPedestrians(section);
   spawnNeonAdsByBuildings(section);
-  if (isPatrolSector()) spawnAirplanes(section);
-  updateChargeMeter();
+  if (surveillance.isPatrolSector()) surveillance.spawnAirplanes(section);
+  hud.updateChargeMeter();
 }
 
 function showOpeningStage(stage, text) {
@@ -721,8 +524,21 @@ function stopInterceptHints(timer) {
   interceptHint.hidden = true;
 }
 
+let skipOpening = false;
 function waitForOpeningStage(duration = openingStageDuration) {
-  return new Promise((resolve) => setTimeout(resolve, duration));
+  if (skipOpening) return Promise.resolve();
+  return new Promise((resolve) => {
+    function finish(event) {
+      if (event) skipOpening = true;
+      clearTimeout(timer);
+      window.removeEventListener('pointerdown', finish);
+      window.removeEventListener('keydown', finish);
+      resolve();
+    }
+    const timer = setTimeout(finish, duration);
+    window.addEventListener('pointerdown', finish);
+    window.addEventListener('keydown', finish);
+  });
 }
 
 function requestInitialSector() {
@@ -773,33 +589,36 @@ async function loadInitialSection(request = requestInitialSector()) {
   try {
     let origin = section;
     activateSection(origin);
-    extractionSite = findOffRoadSpawn(origin);
-    if (!extractionSite) {
+    state.extractionSite = findOffRoadSpawn(origin);
+    if (!state.extractionSite) {
       const start = arenaRoute[0];
       const bounds = sectionBounds(start.x, start.z);
       origin = buildMapSection(start.x, start.z, bounds.box, generateMapData(start.x, start.z, bounds));
       activateSection(origin);
-      extractionSite = findOffRoadSpawn(origin);
+      state.extractionSite = findOffRoadSpawn(origin);
     }
-    if (!extractionSite) {
+    if (!state.extractionSite) {
       showOpeningStage('error', 'NO SAFE JACK-IN POINT');
       offerMapRetry(loadInitialSection);
       return;
     }
-    camera.position.copy(extractionSite.point);
+    camera.position.copy(state.extractionSite.point);
     camera.position.y = playerHeight;
-    placeDataVault();
-    spawnSectionTraffic(activeSection);
+    camera.rotation.set(0.055, -Math.PI / 4, 0);
+    orientDistrict(camera.rotation.y);
+    if (!reducedMotion.matches && !skipOpening) beginPulse(camera.position, 'entry');
+    progression.placeDataVault();
+    spawnSectionTraffic(state.activeSection);
     scene.add(directionalLight, ambientLight, ground, sun);
     sceneLoaded = true;
     startGameplay();
   } catch (error) {
     console.error('Failed to set up initial sector', error);
-    if (dataVault) disposeObjects([dataVault]);
-    dataVault = null;
-    disposeObjects(cars);
-    cars = [];
-    extractionSite = null;
+    if (state.dataVault) disposeObjects([state.dataVault]);
+    state.dataVault = null;
+    disposeObjects(state.cars);
+    state.cars = [];
+    state.extractionSite = null;
     showOpeningStage('error', 'SECTOR SYNC FAILED');
     offerMapRetry(loadInitialSection);
   }
@@ -809,160 +628,22 @@ function startGameplay() {
   openingBackdrop.hidden = true;
   introDiv.hidden = true;
   interceptHint.hidden = true;
-  gameplayReady = true;
-  arenaStatus.hidden = false;
+  state.gameplayReady = true;
+  hud.arenaStatus.hidden = false;
   if (showDesktopHints) document.getElementById('info').style.display = 'block';
   if (hasTouchControls) document.getElementById('controls').style.display = 'block';
-  chargeMeter.style.display = 'block';
-  healthDisplay.style.display = 'block';
-  updateReticleVisibility();
-  showMessage(sectorCues[0], objectiveMessageDuration);
-}
-
-const noiseTexture = document.createElement('canvas');
-noiseTexture.width = 100;
-noiseTexture.height = 100;
-const ctx = noiseTexture.getContext('2d');
-const imageData = ctx.createImageData(100, 100);
-for (let i = 0; i < imageData.data.length; i += 4) {
-  const value = Math.random() * 255;
-  imageData.data[i] = value;
-  imageData.data[i + 1] = value;
-  imageData.data[i + 2] = value;
-  imageData.data[i + 3] = 255;
-}
-ctx.putImageData(imageData, 0, 0);
-
-function showNoiseOverlay() {
-  const noiseOverlay = document.getElementById('noiseOverlay');
-  noiseOverlay.width = window.innerWidth;
-  noiseOverlay.height = window.innerHeight;
-  const overlayCtx = noiseOverlay.getContext('2d');
-  const imageData = overlayCtx.createImageData(noiseOverlay.width, noiseOverlay.height);
-  const data = imageData.data;
-  for (let i = 0; i < data.length; i += 4) {
-    const value = Math.random() * 255;
-    data[i] = value;
-    data[i + 1] = value;
-    data[i + 2] = value;
-    data[i + 3] = 255;
-  }
-  overlayCtx.putImageData(imageData, 0, 0);
-  noiseOverlay.style.display = 'block';
-  noiseOverlay.style.opacity = '0.5';
-}
-
-function spawnCars(section) {
-  if (activeSection.routeIndex === 0 && section.vaultSite && spawnOpeningTransports(section)) return;
-  for (const { road, indices } of section.spawnRoads.slice(0, numCars)) {
-    const distantIndices = indices.filter(
-      (index) => road.points[index].distanceToSquared(camera.position) > 900,
-    );
-    const candidates = distantIndices.length ? distantIndices : indices;
-    const currentIndex = candidates[Math.floor(Math.random() * candidates.length)];
-    spawnCarOnRoad(road, currentIndex);
-  }
-}
-
-function spawnOpeningTransports({ box, spawnRoads, vaultSite }) {
-  const start = camera.position;
-  const dx = vaultSite.x - start.x;
-  const dz = vaultSite.z - start.z;
-  const lengthSquared = dx * dx + dz * dz;
-  if (lengthSquared === 0) return false;
-
-  const routeBands = [[], [], []];
-  for (const { road, indices } of spawnRoads) {
-    for (const index of indices) {
-      const point = road.points[index].clone().lerp(road.points[index + 1], 0.5);
-      if (!isPointInSection(point, box) || point.distanceToSquared(start) < 35 ** 2) continue;
-      const x = point.x - start.x;
-      const z = point.z - start.z;
-      const along = Math.max(0, Math.min(1, (x * dx + z * dz) / lengthSquared));
-      const distance = (x - dx * along) ** 2 + (z - dz * along) ** 2;
-      routeBands[Math.min(2, Math.floor(along * 3))].push({ road, index, point, distance });
-    }
-  }
-  for (const band of routeBands) {
-    band.sort((a, b) => a.distance - b.distance);
-    const target = Math.min(numCars, cars.length + Math.ceil(numCars / routeBands.length));
-    for (const { road, index, point } of band) {
-      if (cars.length >= target) break;
-      if (cars.some((car) => car.position.distanceToSquared(point) < 18 ** 2) || !siteClear(point, 2.5))
-        continue;
-      spawnCarOnRoad(road, index, point);
-    }
-  }
-  return cars.length > 0;
-}
-
-function spawnCarOnRoad(road, currentIndex, startPos = road.points[currentIndex]) {
-  const carMaterial = new THREE.MeshPhongMaterial({
-    color: 0x0a0a1a,
-    emissive: cyberpunkColors[Math.floor(Math.random() * cyberpunkColors.length)],
-    emissiveIntensity: 1.5,
-  });
-  const car = new THREE.Mesh(carGeometry, carMaterial);
-  car.position.set(startPos.x, carElevation, startPos.z);
-  const speed = carSpeed + Math.random() * 0.5;
-  car.userData = {
-    type: 'car',
-    road,
-    currentIndex,
-    dir: startPos === road.points[currentIndex] && currentIndex > 0 && Math.random() < 0.5 ? -1 : 1,
-    speed,
-    baseSpeed: speed,
-    bounceVelocity: new THREE.Vector3(),
-  };
-  const target = road.points[currentIndex + car.userData.dir];
-  const moveDir = new THREE.Vector3().subVectors(target, car.position);
-  car.rotation.y = Math.atan2(moveDir.x, moveDir.z) + Math.PI / 2;
-  cars.push(car);
-  scene.add(car);
-}
-
-function updateTransportSupply(step) {
-  transportSupplyTimer -= step;
-  if (transportSupplyTimer > 0) return;
-  transportSupplyTimer = transportSupplyInterval;
-
-  const { box, spawnRoads } = activeSection;
-  const available = (car) => isPointInSection(car.position, box) && siteClear(car.position, 0);
-  const remaining = cars.filter(available).length;
-  if (remaining >= transportLowWatermark) return;
-
-  const playerPosition = camera.position;
-  const candidates = [];
-  for (const { road, indices } of spawnRoads) {
-    for (const index of indices) {
-      const start = road.points[index];
-      const midpoint = start.clone().lerp(road.points[index + 1], 0.5);
-      for (const point of [start, midpoint]) {
-        if (!isPointInSection(point, box)) continue;
-        const distance = point.distanceToSquared(playerPosition);
-        if (distance < 30 ** 2 || !siteClear(point, 2.5)) continue;
-        candidates.push({ road, index, point, distance });
-      }
-    }
-  }
-  // Prefer arrivals a short way up the road, outside the player's immediate space.
-  candidates.sort((a, b) => (a.distance < 90 ** 2) - (b.distance < 90 ** 2) || a.distance - b.distance);
-
-  const distantTraffic = cars.filter(
-    (car) => car.position.distanceToSquared(playerPosition) > 300 ** 2 && !available(car),
+  hud.chargeMeter.style.display = 'block';
+  hud.healthDisplay.style.display = 'block';
+  hud.updateReticleVisibility();
+  document.body.classList.toggle('touch', hasTouchControls);
+  hud.updateArenaStatus();
+  hud.showMessage(
+    hasTouchControls
+      ? 'Left stick to move · Right stick to aim · Tap Fire'
+      : 'Click to capture mouse   /   Esc to release',
+    5800,
   );
-  let needed = transportRefillTarget - remaining;
-  for (const { road, index, point } of candidates) {
-    if (cars.some((car) => car.position.distanceToSquared(point) < 18 ** 2)) continue;
-    if (cars.length >= numCars) {
-      const departing = distantTraffic.pop();
-      if (!departing) break;
-      disposeObjects([departing]);
-      cars.splice(cars.indexOf(departing), 1);
-    }
-    spawnCarOnRoad(road, index, point);
-    if (--needed === 0) break;
-  }
+  document.getElementById('message').dataset.onboarding = '';
 }
 
 function findIntroEnforcerSite(section) {
@@ -986,10 +667,13 @@ function findIntroEnforcerSite(section) {
 function spawnPedestrians(section) {
   const { spawnRoads, box } = section;
   if (spawnRoads.length === 0) return;
-  const enforcerCount = Math.min(18 + activeSection.routeIndex * 2, 4 + activeSection.routeIndex * 4);
+  const enforcerCount = Math.min(
+    18 + state.activeSection.routeIndex * 2,
+    4 + state.activeSection.routeIndex * 4,
+  );
   const entrySector = sections.get(sectionKey(arenaRoute[0].x, arenaRoute[0].z));
   const introSite =
-    activeSection.routeIndex === 1
+    state.activeSection.routeIndex === 1
       ? (findIntroEnforcerSite(section) ?? findIntroEnforcerSite(entrySector))
       : null;
   let spawned = 0;
@@ -1012,17 +696,7 @@ function spawnPedestrians(section) {
     }
     if ((!isPointInSection(currentPos, box) && !intro) || !isSpawnClear(currentPos)) continue;
 
-    const bodyColors = [0x111133, 0x222244, 0x333355, 0x112233];
-    const headColors = [0xffcc99, 0xffaa77, 0xffddaa];
-    const chosenBodyColor = bodyColors[Math.floor(Math.random() * bodyColors.length)];
-    const chosenHeadColor = headColors[Math.floor(Math.random() * headColors.length)];
-
-    const pedMat = new THREE.MeshPhongMaterial({
-      color: chosenBodyColor,
-      emissive: 0x222255,
-      emissiveIntensity: 0.8,
-    });
-    const torso = new THREE.Mesh(pedTorsoGeometry.clone(), pedMat);
+    const torso = createWatchdog();
     torso.position.set(currentPos.x, pedestrianElevation, currentPos.z);
     torso.userData = {
       type: 'pedestrian',
@@ -1030,7 +704,7 @@ function spawnPedestrians(section) {
       speed: pedestrianSpeed,
       walkCycle: 0,
       pursuit: null,
-      sightTimer: Math.random() * enforcerSightInterval,
+      sightTimer: Math.random() * surveillance.enforcerSightInterval,
       shootTimer: 0,
       radius: 1.5,
       bounceVelocity: new THREE.Vector3(),
@@ -1038,489 +712,15 @@ function spawnPedestrians(section) {
       lastPosition: currentPos.clone(),
     };
 
-    const headMat = new THREE.MeshPhongMaterial({ color: chosenHeadColor });
-    const head = new THREE.Mesh(pedHeadGeometry.clone(), headMat);
-    head.position.set(0, 2.5, 0);
-    torso.add(head);
-
-    const eyeMat = new THREE.MeshBasicMaterial({
-      color: cyberpunkColors[Math.floor(Math.random() * cyberpunkColors.length)],
-      transparent: true,
-      opacity: 0.7,
-    });
-    const leftEye = new THREE.Mesh(pedEyeGeometry.clone(), eyeMat);
-    leftEye.position.set(0.15, 0.25, 0.3);
-    head.add(leftEye);
-    const rightEye = new THREE.Mesh(pedEyeGeometry.clone(), eyeMat);
-    rightEye.position.set(-0.15, 0.25, 0.3);
-    head.add(rightEye);
-
-    const armMat = new THREE.MeshPhongMaterial({ color: chosenBodyColor });
-    const leftUpperArm = new THREE.Mesh(pedArmUpperGeometry.clone(), armMat);
-    leftUpperArm.position.set(0.7, 1.25, 0);
-    leftUpperArm.userData = { isArm: true, isLeft: true };
-    torso.add(leftUpperArm);
-    const leftLowerArm = new THREE.Mesh(pedArmLowerGeometry.clone(), armMat);
-    leftLowerArm.position.set(0, -1.25, 0);
-    leftUpperArm.add(leftLowerArm);
-
-    const rightUpperArm = new THREE.Mesh(pedArmUpperGeometry.clone(), armMat);
-    rightUpperArm.position.set(-0.7, 1.25, 0);
-    rightUpperArm.userData = { isArm: true, isLeft: false };
-    torso.add(rightUpperArm);
-    const rightLowerArm = new THREE.Mesh(pedArmLowerGeometry.clone(), armMat);
-    rightLowerArm.position.set(0, -1.25, 0);
-    rightUpperArm.add(rightLowerArm);
-
-    const legMat = new THREE.MeshPhongMaterial({ color: chosenBodyColor });
-    const torsoBottomY = -0.5;
-    const upperLegHeight = 1;
-    const lowerLegHeight = 1;
-
-    const leftUpperLeg = new THREE.Mesh(pedLegUpperGeometry.clone(), legMat);
-    leftUpperLeg.position.set(0.35, torsoBottomY, 0);
-    leftUpperLeg.userData = { isLeg: true, isLeft: true };
-    torso.add(leftUpperLeg);
-    const leftLowerLeg = new THREE.Mesh(pedLegLowerGeometry.clone(), legMat);
-    leftLowerLeg.position.set(0, -(upperLegHeight / 2) - lowerLegHeight / 2, 0);
-    leftUpperLeg.add(leftLowerLeg);
-
-    const rightUpperLeg = new THREE.Mesh(pedLegUpperGeometry.clone(), legMat);
-    rightUpperLeg.position.set(-0.35, torsoBottomY, 0);
-    rightUpperLeg.userData = { isLeg: true, isLeft: false };
-    torso.add(rightUpperLeg);
-    const rightLowerLeg = new THREE.Mesh(pedLegLowerGeometry.clone(), legMat);
-    rightLowerLeg.position.set(0, -(upperLegHeight / 2) - lowerLegHeight / 2, 0);
-    rightUpperLeg.add(rightLowerLeg);
-
-    const augmentationGeo = new THREE.BoxGeometry(0.2, 0.2, 0.2);
-    const augmentationMat = new THREE.MeshBasicMaterial({
-      color: cyberpunkColors[Math.floor(Math.random() * cyberpunkColors.length)],
-      transparent: true,
-      opacity: 0.7,
-    });
-    const augmentation1 = new THREE.Mesh(augmentationGeo, augmentationMat);
-    augmentation1.position.set(0.3, 2.5, 0.3);
-    torso.add(augmentation1);
-    const augmentation2 = new THREE.Mesh(augmentationGeo, augmentationMat);
-    augmentation2.position.set(-0.3, 2.5, -0.3);
-    torso.add(augmentation2);
-
-    pedestrians.push(torso);
+    poseWatchdog(torso, false);
+    state.pedestrians.push(torso);
     scene.add(torso);
     spawned++;
   }
 }
 
-function spawnAirplanes(section) {
-  const carryingPatrol = airplanes[0]?.userData.surveillance;
-  if (carryingPatrol) {
-    carryingPatrol.route = patrolRoute(section);
-    carryingPatrol.waypoint = 0;
-  } else if (isPatrolSector()) {
-    spawnSurveillancePatrol(patrolRoute(section));
-  }
-  if (activeSection.routeIndex < 4) return;
-  for (let i = airplanes.length; i < numAirplanes; i++) {
-    const airplane = new THREE.Mesh(airplaneGeometry, airplaneMaterial);
-    airplane.position.set(
-      cityBounds.min.x + Math.random() * (cityBounds.max.x - cityBounds.min.x),
-      airplaneAltitude,
-      cityBounds.min.z + Math.random() * (cityBounds.max.z - cityBounds.min.z),
-    );
-    airplane.rotation.y = Math.random() * Math.PI * 2;
-    airplane.userData = {
-      type: 'airplane',
-      speed: airplaneSpeed + Math.random(),
-      direction: new THREE.Vector3(Math.sin(airplane.rotation.y), 0, Math.cos(airplane.rotation.y)),
-    };
-    airplanes.push(airplane);
-    scene.add(airplane);
-  }
-}
-
-function isPatrolSector() {
-  return activeSection.routeIndex >= skimmerUnlockKeys;
-}
-
-function patrolRoute(section, vault = section.vaultSite) {
-  const { min, max } = section.box;
-  const insetX = (max.x - min.x) * 0.2;
-  const insetZ = (max.z - min.z) * 0.2;
-  const route = [
-    new THREE.Vector3(min.x + insetX, patrolAltitude, min.z + insetZ),
-    new THREE.Vector3(max.x - insetX, patrolAltitude, min.z + insetZ),
-    new THREE.Vector3(max.x - insetX, patrolAltitude, max.z - insetZ),
-    new THREE.Vector3(min.x + insetX, patrolAltitude, max.z - insetZ),
-  ];
-  if (vault) {
-    // Tighten the patrol after each key while keeping the loop inside its sector.
-    const progress = Math.max(
-      0,
-      Math.min(
-        1,
-        (activeSection.routeIndex - skimmerUnlockKeys) / (arenaRoute.length - 1 - skimmerUnlockKeys),
-      ),
-    );
-    const farthest = Math.max(...route.map((point) => Math.hypot(point.x - vault.x, point.z - vault.z)));
-    // Leave a turn beyond the sweep so players still get a window to approach.
-    const maxPull = Math.max(0, 1 - (patrolScanRadius + 38) / farthest);
-    const pull = Math.min(progress * 0.58, maxPull);
-    for (const point of route) {
-      point.x += (vault.x - point.x) * pull;
-      point.z += (vault.z - point.z) * pull;
-    }
-  }
-  return route;
-}
-
-function spawnSurveillancePatrol(route, startIndex = 0) {
-  const airframe = new THREE.MeshPhongMaterial({
-    color: patrolSweepColor,
-    emissive: patrolSweepColor,
-    emissiveIntensity: 0.85,
-  });
-  const patrol = new THREE.Mesh(airplaneGeometry, airframe);
-  const airframeScale = 1.6;
-  patrol.scale.setScalar(airframeScale);
-
-  const cone = new THREE.Mesh(
-    new THREE.CylinderGeometry(0, patrolScanRadius, patrolAltitude, 28, 1, true),
-    new THREE.MeshBasicMaterial({
-      color: patrolSweepColor,
-      side: THREE.DoubleSide,
-      transparent: true,
-      depthWrite: false,
-      opacity: 0.12,
-    }),
-  );
-  // Counter the airframe scale so the visible search area matches the sensor.
-  cone.scale.setScalar(1 / airframeScale);
-  cone.position.y = -patrolAltitude / (2 * airframeScale);
-  const scanBand = new THREE.Mesh(
-    new THREE.CylinderGeometry(1, 1, 1, 28, 1, true),
-    glowMaterial(patrolSweepColor, 0),
-  );
-  patrol.add(cone, scanBand);
-
-  patrol.position.copy(route[startIndex]);
-  patrol.userData = {
-    type: 'airplane',
-    surveillance: {
-      cone,
-      scanBand,
-      airframeScale,
-      sweepPhase: 0,
-      inCone: false,
-      route,
-      waypoint: (startIndex + 1) % route.length,
-      timeUntilScan: patrolScanInterval,
-      cueCooldown: 0,
-      exposure: 0,
-      hiddenTime: 0,
-      reacquireTime: 0,
-      groundContact: false,
-      tracing: false,
-      lastKnown: new THREE.Vector3(),
-      linkedEnforcers: new Set(),
-    },
-  };
-  airplanes.push(patrol);
-  scene.add(patrol);
-  return patrol;
-}
-
-function surveillanceLineOfSight(origin, target) {
-  const direction = new THREE.Vector3().subVectors(target, origin);
-  const distance = direction.length();
-  if (distance === 0) return true;
-  const ray = new THREE.Raycaster(origin, direction.divideScalar(distance), 0, distance);
-  return raycastBuildings(ray).length === 0;
-}
-
-function enforcerCanSee(enforcer, target, range) {
-  if (enforcer.position.distanceToSquared(target) > range ** 2) return false;
-  const eyes = enforcer.position.clone();
-  eyes.y += 2;
-  return surveillanceLineOfSight(eyes, target);
-}
-
-function reportEnforcerContact(enforcer, point) {
-  const data = enforcer.userData;
-  const pursuit = data.pursuit;
-  if (pursuit) {
-    pursuit.lastKnown.copy(point);
-    pursuit.trailTime = enforcerTrailTime;
-    pursuit.searchPoint = null;
-    return;
-  }
-  data.pursuit = {
-    lastKnown: point.clone(),
-    trailTime: enforcerTrailTime,
-    seeing: false,
-    searchPoint: null,
-    searchTime: 0,
-  };
-  data.sightTimer = 0;
-  data.shootTimer = 0;
-  const marker = new THREE.Mesh(
-    new THREE.DodecahedronGeometry(0.85),
-    new THREE.MeshBasicMaterial({ color: data.skimmerLinked ? patrolTraceColor : enforcerTraceColor }),
-  );
-  marker.position.y = 3.8;
-  marker.raycast = () => {};
-  data.traceMarker = marker;
-  enforcer.add(marker);
-}
-
-function alertEnforcersNear(origin, point = origin, excluded = null) {
-  for (const enforcer of pedestrians) {
-    if (
-      enforcer !== excluded &&
-      !enforcer.userData.pursuit &&
-      enforcer.position.distanceToSquared(origin) < pedestrianAlertDistance ** 2
-    ) {
-      reportEnforcerContact(enforcer, point);
-    }
-  }
-}
-
-function findEnforcerSearchExit(enforcer, anchor) {
-  const road = nearestRoadPoint(roads, anchor);
-  const heading = road.direction ?? enforcer.userData.dir;
-  const start = enforcer.position;
-  const side = heading.x * enforcer.userData.dir.x + heading.z * enforcer.userData.dir.z < 0 ? -1 : 1;
-  const exit = (distance) =>
-    checkBuildingCollisions(
-      start,
-      start.clone().addScaledVector(heading, distance),
-      enforcer.userData.radius,
-    );
-  const preferred = exit(side * 23);
-  return preferred.distanceToSquared(start) > 12 ** 2 ? preferred : exit(-side * 23);
-}
-
-function updateEnforcerPursuit(enforcer, step) {
-  const data = enforcer.userData;
-  if (escapeBeam) reportEnforcerContact(enforcer, camera.position);
-  data.sightTimer -= step;
-  if (data.sightTimer <= 0) {
-    const range = data.pursuit ? pedestrianAlertDistance : enforcerSpotDistance;
-    const seeing = enforcerCanSee(enforcer, camera.position, range);
-    if (seeing && !escapeBeam) reportEnforcerContact(enforcer, camera.position);
-    data.sightTimer = enforcerSightInterval;
-    if (data.pursuit) data.pursuit.seeing = seeing;
-  }
-
-  const pursuit = data.pursuit;
-  if (!pursuit || pursuit.seeing || escapeBeam) return;
-  if (!pursuit.searchPoint) {
-    pursuit.trailTime -= step;
-    const dx = pursuit.lastKnown.x - enforcer.position.x;
-    const dz = pursuit.lastKnown.z - enforcer.position.z;
-    if (dx * dx + dz * dz > 5 ** 2 && pursuit.trailTime > 0) return;
-    pursuit.searchPoint = findEnforcerSearchExit(enforcer, pursuit.lastKnown);
-    pursuit.searchTime = enforcerSearchTime;
-  }
-  pursuit.searchTime -= step;
-  if (pursuit.searchTime <= 1e-8) {
-    data.pursuit = null;
-    data.pathState = null;
-    if (data.traceMarker) {
-      disposeObjects([data.traceMarker]);
-      delete data.traceMarker;
-    }
-  }
-}
-
-function alertNearbyEnforcers(position, linked) {
-  if (linked.size >= patrolLinkLimit) return;
-  const nearby = [];
-  for (const enforcer of pedestrians) {
-    if (linked.has(enforcer)) continue;
-    const distance = Math.hypot(enforcer.position.x - position.x, enforcer.position.z - position.z);
-    if (distance <= patrolAlertRadius) nearby.push({ enforcer, distance });
-  }
-  nearby.sort((a, b) => a.distance - b.distance);
-  for (const { enforcer } of nearby.slice(0, patrolLinkLimit - linked.size)) {
-    linked.add(enforcer);
-    enforcer.userData.skimmerLinked = true;
-    reportEnforcerContact(enforcer, camera.position);
-    enforcer.userData.traceMarker.material.color.setHex(patrolTraceColor);
-  }
-}
-
-function scanFromPatrol(airplane, patrol) {
-  if (!patrol.tracing && patrol.reacquireTime <= 0 && !isPatrolSector()) return;
-  const player = camera.position;
-  const position = airplane.position;
-  const inCone =
-    Math.hypot(player.x - position.x, player.z - position.z) <=
-    (patrolScanRadius * (position.y - player.y)) / patrolAltitude;
-  patrol.inCone = inCone;
-  if (escapeBeam) return;
-  const visible = inCone && surveillanceLineOfSight(position, player);
-  patrol.cueCooldown = Math.max(0, patrol.cueCooldown - patrolScanInterval);
-  if (inCone && patrol.cueCooldown === 0) {
-    playSkimmerSweep();
-    patrol.cueCooldown = 0.45;
-  } else if (!inCone) {
-    patrol.cueCooldown = 0;
-  }
-
-  if (!patrol.tracing) {
-    if (patrol.reacquireTime > 0) {
-      patrol.reacquireTime -= patrolScanInterval;
-      if (patrol.reacquireTime > 1e-8) return;
-      patrol.reacquireTime = 0;
-      patrol.cone.visible = isPatrolSector();
-      if (!patrol.cone.visible) return;
-    }
-    patrol.exposure = visible ? patrol.exposure + patrolScanInterval : 0;
-    if (patrol.exposure + 1e-8 < patrolAcquireTime) return;
-    patrol.tracing = true;
-    patrol.cone.material.color.setHex(patrolTraceColor);
-    patrol.scanBand.material.color.setHex(patrolTraceColor);
-    showMessage('Skimmer has your signal. Exit the cone or break sight.');
-  }
-
-  for (const enforcer of patrol.linkedEnforcers) {
-    if (!pedestrians.includes(enforcer)) patrol.linkedEnforcers.delete(enforcer);
-  }
-
-  patrol.groundContact =
-    !visible &&
-    inCone &&
-    [...patrol.linkedEnforcers].some((enforcer) => {
-      const ground = enforcer.position;
-      return (
-        Math.hypot(ground.x - position.x, ground.z - position.z) <= patrolRadioRadius &&
-        enforcerCanSee(enforcer, player, pedestrianAlertDistance)
-      );
-    });
-
-  if (visible || patrol.groundContact) {
-    patrol.lastKnown.copy(player);
-    patrol.hiddenTime = 0;
-    if (visible) alertNearbyEnforcers(position, patrol.linkedEnforcers);
-    for (const enforcer of patrol.linkedEnforcers) reportEnforcerContact(enforcer, player);
-    return;
-  }
-
-  patrol.hiddenTime += patrolScanInterval;
-  if (patrol.hiddenTime + 1e-8 >= skimmerTraceTimeout(patrol)) {
-    for (const enforcer of patrol.linkedEnforcers) {
-      delete enforcer.userData.skimmerLinked;
-      enforcer.userData.traceMarker?.material.color.setHex(enforcerTraceColor);
-    }
-    patrol.linkedEnforcers.clear();
-    patrol.tracing = false;
-    patrol.exposure = 0;
-    patrol.hiddenTime = 0;
-    patrol.reacquireTime = patrolReacquireDelay;
-    patrol.searchAngle = Math.atan2(position.z - patrol.lastKnown.z, position.x - patrol.lastKnown.x);
-    patrol.cone.material.color.setHex(patrolSweepColor);
-    patrol.scanBand.material.color.setHex(patrolSweepColor);
-    showMessage('Skimmer lost your signal. It’s sweeping where it last saw you.', 3000);
-  }
-}
-
-function skimmerTraceTimeout(patrol) {
-  return patrol.linkedEnforcers.size > 0 ? patrolLinkedLoseTime : patrolLoseTime;
-}
-
-function updateSkimmerSweep(elapsed) {
-  for (const airplane of airplanes) {
-    const patrol = airplane.userData.surveillance;
-    if (!patrol) continue;
-    const { cone, scanBand, airframeScale } = patrol;
-    scanBand.visible = cone.visible;
-    if (!cone.visible) continue;
-    patrol.sweepPhase = (patrol.sweepPhase + elapsed * (patrol.tracing ? 0.95 : 0.65)) % 1;
-    const phase = patrol.sweepPhase;
-    const pulse = Math.sin(Math.PI * phase);
-    const radius = (patrolScanRadius * phase) / airframeScale;
-    cone.material.opacity = (patrol.tracing ? 0.18 : 0.085) + 0.065 * pulse;
-    scanBand.position.y = (-patrolAltitude * phase) / airframeScale;
-    scanBand.scale.set(radius, 2.2 / airframeScale, radius);
-    scanBand.material.opacity = pulse * (patrol.tracing ? 0.6 : 0.4);
-  }
-}
-
-function startExtractionPursuit() {
-  for (const enforcer of pedestrians) reportEnforcerContact(enforcer, camera.position);
-  huntingPedestrians = pedestrians.length;
-
-  const route = patrolRoute(activeSection, null);
-  const ingress = route
-    .map((point, index) => ({ index, distance: point.distanceToSquared(camera.position) }))
-    .sort((a, b) => a.distance - b.distance);
-  const skimmers = airplanes.filter((airplane) => airplane.userData.surveillance);
-  for (let index = 0; skimmers.length < extractionSkimmerCount; index++) {
-    skimmers.push(spawnSurveillancePatrol(route, ingress[index].index));
-  }
-  skimmers.forEach((airplane, index) => {
-    const patrol = airplane.userData.surveillance;
-    patrol.tracing = true;
-    patrol.hiddenTime = 0;
-    patrol.reacquireTime = 0;
-    patrol.lastKnown.copy(camera.position);
-    patrol.extractionStandoff = skimmerFollowDistance + index * 16;
-    patrol.sweepPhase = index / skimmers.length;
-    patrol.cone.visible = true;
-    patrol.cone.material.color.setHex(patrolTraceColor);
-    patrol.scanBand.material.color.setHex(patrolTraceColor);
-  });
-}
-
-function updateSurveillancePatrol(airplane, step) {
-  const patrol = airplane.userData.surveillance;
-  const position = airplane.position;
-  const searching = !patrol.tracing && patrol.reacquireTime > 0;
-  let target = escapeBeam
-    ? camera.position
-    : patrol.tracing
-      ? patrol.lastKnown
-      : patrol.route[patrol.waypoint];
-  if (searching) {
-    const angle = patrol.searchAngle + (patrolReacquireDelay - patrol.reacquireTime) * 0.5;
-    target = patrol.lastKnown.clone();
-    target.x += skimmerFollowDistance * Math.cos(angle);
-    target.z += skimmerFollowDistance * Math.sin(angle);
-  }
-  const direction = new THREE.Vector3(target.x - position.x, 0, target.z - position.z);
-  const distance = direction.length();
-  const standoff = patrol.tracing ? (patrol.extractionStandoff ?? skimmerFollowDistance) : 0;
-  if (distance > standoff) {
-    const speed = patrol.tracing ? skimmerPursuitSpeed : skimmerPatrolSpeed;
-    airplane.rotation.y = Math.atan2(direction.x, direction.z);
-    direction.multiplyScalar(Math.min(speed * step, distance - standoff) / distance);
-    const next = position.clone().add(direction);
-    if (isOpenPosition(next, sections)) {
-      position.copy(next);
-    } else if (patrol.tracing || searching) {
-      // Follow the edge of an unopened sector until the pursuit route is clear.
-      next.z = position.z;
-      if (isOpenPosition(next, sections)) position.x = next.x;
-      next.x = position.x;
-      next.z += direction.z;
-      if (isOpenPosition(next, sections)) position.z = next.z;
-    }
-  } else if (!patrol.tracing && !searching) {
-    patrol.waypoint = (patrol.waypoint + 1) % patrol.route.length;
-  }
-
-  patrol.timeUntilScan -= step;
-  if (patrol.timeUntilScan <= 0) {
-    patrol.timeUntilScan += patrolScanInterval;
-    scanFromPatrol(airplane, patrol);
-  }
-}
-
-function addExplosionVisual(x, y, z, radius) {
-  const explosionGeo = new THREE.SphereGeometry(radius, 8, 8);
-  const explosionMat = new THREE.MeshBasicMaterial({ color: 0xff0000, transparent: true, opacity: 0.8 });
-  const explosion = new THREE.Mesh(explosionGeo, explosionMat);
+function addExplosionVisual(x, y, z, radius, color) {
+  const explosion = packetBurst(color, radius * 1.65);
   explosion.position.set(x, y, z);
   explosion.userData.startTime = performance.now();
   scene.add(explosion);
@@ -1528,87 +728,32 @@ function addExplosionVisual(x, y, z, radius) {
 }
 
 function showTransportExplosion(x, y, z) {
-  addExplosionVisual(x, y, z, 5);
-  playExplosionSound();
+  addExplosionVisual(x, y + 2, z, 4, 0x56ffdc);
+  audio.playExplosionSound();
 }
 
 function createPedestrianExplosion(x, y, z) {
-  addExplosionVisual(x, y, z, 2);
-  playExplosionSound();
+  addExplosionVisual(x, y, z, 2, 0xff3769);
+  audio.playExplosionSound();
 
   const distanceToPlayer = camera.position.distanceTo(new THREE.Vector3(x, y, z));
-  if (distanceToPlayer < 10 && !isDead) {
+  if (distanceToPlayer < 10 && !state.isDead) {
     reducePlayerHealth(5);
   }
 }
 
-function checkCarCollisions() {
-  const collisionThreshold = 6;
-  for (let i = 0; i < cars.length; i++) {
-    for (let j = i + 1; j < cars.length; j++) {
-      if (cars[i] && cars[j] && cars[i].position.distanceTo(cars[j].position) < collisionThreshold) {
-        const dirI = cars[i].userData.dir;
-        const dirJ = cars[j].userData.dir;
-        cars[i].userData.dir = -dirI;
-        cars[j].userData.dir = -dirJ;
-
-        const avoidDir = new THREE.Vector3().subVectors(cars[i].position, cars[j].position).normalize();
-        cars[i].userData.bounceVelocity.add(avoidDir.multiplyScalar(1));
-        cars[j].userData.bounceVelocity.add(avoidDir.multiplyScalar(-1));
-
-        cars[i].userData.speed = cars[i].userData.baseSpeed;
-        cars[j].userData.speed = cars[j].userData.baseSpeed;
-
-        const nextIdxI = cars[i].userData.currentIndex + cars[i].userData.dir;
-        if (nextIdxI >= 0 && nextIdxI < cars[i].userData.road.points.length) {
-          const targetI = cars[i].userData.road.points[nextIdxI];
-          const moveDirI = new THREE.Vector3().subVectors(targetI, cars[i].position).normalize();
-          cars[i].rotation.y = Math.atan2(moveDirI.x, moveDirI.z) + Math.PI / 2;
-        }
-        const nextIdxJ = cars[j].userData.currentIndex + cars[j].userData.dir;
-        if (nextIdxJ >= 0 && nextIdxJ < cars[j].userData.road.points.length) {
-          const targetJ = cars[j].userData.road.points[nextIdxJ];
-          const moveDirJ = new THREE.Vector3().subVectors(targetJ, cars[j].position).normalize();
-          cars[j].rotation.y = Math.atan2(moveDirJ.x, moveDirJ.z) + Math.PI / 2;
-        }
-      }
-    }
-  }
-
-  for (let i = 0; i < cars.length; i++) {
-    const d = camera.position.distanceTo(cars[i].position);
-    if (d < collisionThreshold) {
-      const hitDir = new THREE.Vector3().subVectors(camera.position, cars[i].position).normalize();
-      const pushed = camera.position.clone().addScaledVector(hitDir, 2);
-      camera.position.copy(checkBuildingCollisions(camera.position, pushed, playerRadius));
-      reducePlayerHealth(1);
-    }
-  }
-}
-
-let birdViewActive = false;
 function toggleScan() {
-  birdViewActive = !birdViewActive;
-  document.getElementById('map-button').classList.toggle('active', birdViewActive);
-  updateReticleVisibility();
-}
-
-function showMessage(text, duration = 8000) {
-  const message = document.getElementById('message');
-  clearTimeout(messageTimeout);
-  message.innerText = text;
-  message.style.opacity = '1';
-  messageTimeout = setTimeout(() => {
-    message.style.opacity = '0';
-  }, duration);
+  state.birdViewActive = !state.birdViewActive;
+  document.getElementById('map-button').classList.toggle('active', state.birdViewActive);
+  hud.updateReticleVisibility();
 }
 
 function showDeathScreen() {
-  if (isDead) return;
-  isDead = true;
+  if (state.isDead) return;
+  state.isDead = true;
   clearMoonStrike(true);
   if (document.pointerLockElement) document.exitPointerLock();
-  birdViewActive = true;
+  state.birdViewActive = true;
   retryMapButton.hidden = true;
   retryMapButton.onclick = null;
   document.getElementById('reticle').style.display = 'none';
@@ -1618,469 +763,37 @@ function showDeathScreen() {
   gameOverDiv.style.color = '#ff8b99';
   gameOverDiv.style.border = '1px solid #ff8b99';
   if (hasTouchControls) document.getElementById('controls').style.display = 'none';
-  showNoiseOverlay();
+  document.body.classList.remove('hack');
+  document.body.classList.add('severed');
+  hud.showNoiseOverlay();
+  hud.arenaStatus.hidden = true;
+  const score = document.createElement('small');
+  score.textContent =
+    state.keysCollected +
+    ' / ' +
+    arenaRoute.length +
+    ' KEYS  ·  ' +
+    state.activeSection.corporation.name.toUpperCase();
+  gameOverDiv.append(score);
+  const retry = document.createElement('button');
+  retry.textContent = 'Reconnect';
+  retry.onclick = () => location.reload();
+  gameOverDiv.append(retry);
 
-  stopAudio();
+  audio.stopAudio();
 
-  playDeath();
-}
-
-function updateVaultBeacon(elapsed) {
-  if (!dataVault) return;
-  const { core, beacon } = dataVault.userData;
-  if (
-    !dataVault.visible &&
-    vaultSiteOutOfSight(dataVault.position, camera.getWorldDirection(new THREE.Vector3()))
-  ) {
-    dataVault.visible = true;
-  }
-  const effect = beacon.userData;
-  const ready = charge >= fullCharge;
-  effect.phase = (effect.phase + elapsed * (ready ? 0.8 : 0.46)) % 1;
-  const pulse = 0.5 - 0.5 * Math.cos(effect.phase * Math.PI * 2);
-  core.rotation.y += elapsed * 0.65;
-  effect.shell.material.opacity = (ready ? 0.22 : 0.13) + pulse * 0.06;
-  effect.spine.material.opacity = (ready ? 0.52 : 0.24) + pulse * 0.14;
-  effect.base.material.opacity = 0.5 + pulse * 0.3;
-  effect.sweeps.forEach((sweep, index) => {
-    const progress = (effect.phase + index / effect.sweeps.length) % 1;
-    const y = 3 + (effect.height - 6) * progress;
-    const radius = effect.lowerRadius + ((effect.upperRadius - effect.lowerRadius) * y) / effect.height;
-    sweep.position.y = y;
-    sweep.scale.set(radius + 0.15, 1.3, radius + 0.15);
-    sweep.material.opacity = (ready ? 0.8 : 0.55) * Math.sin(Math.PI * progress);
-  });
-}
-
-function findVaultSite(section) {
-  const { box, x, z, roads: sectionRoads } = section;
-  const desired = box.getCenter(new THREE.Vector3());
-  desired.y = 0;
-  const next = arenaRoute[activeSection.routeIndex + 1];
-  const size = box.getSize(new THREE.Vector3());
-  if (next) {
-    desired.x -= (next.x - x) * size.x * 0.32;
-    desired.z += (next.z - z) * size.z * 0.32;
-  } else {
-    // Put the final vault toward the outside corner so extraction is a return trip.
-    desired.x -= Math.sign(x) * size.x * 0.32;
-    desired.z += Math.sign(z) * size.z * 0.32;
-  }
-  const forward = camera.getWorldDirection(new THREE.Vector3());
-  const distant = (point) => point.distanceToSquared(camera.position) > 120 ** 2;
-  const concealed = (point) => distant(point) && vaultSiteOutOfSight(point, forward);
-  return (
-    streetObjective(sectionRoads, box, desired, 9, concealed) ??
-    streetObjective(sectionRoads, box, desired, 9, distant) ??
-    streetObjective(sectionRoads, box, desired, 9) ??
-    streetObjective(sectionRoads, box, desired, 3)
-  );
-}
-
-function vaultSiteOutOfSight(point, forward) {
-  // Enclose the full beacon so an off-screen core cannot leave the cone in view.
-  const toCenter = new THREE.Vector3(
-    point.x - camera.position.x,
-    30 - camera.position.y,
-    point.z - camera.position.z,
-  );
-  const distance = toCenter.length();
-  if (distance <= 32) return false;
-  const halfDiagonal = Math.atan(Math.tan((camera.fov * Math.PI) / 360) * Math.hypot(1, camera.aspect));
-  const margin = Math.asin(32 / distance);
-  const facing = (toCenter.x * forward.x + toCenter.y * forward.y + toCenter.z * forward.z) / distance;
-  if (facing < Math.cos(halfDiagonal + margin)) return true;
-
-  const widthAxis = new THREE.Vector3(toCenter.z, 0, -toCenter.x).normalize();
-  return [
-    [0, 60],
-    [-5, 30],
-    [0, 30],
-    [5, 30],
-    [-8, 3],
-    [0, 3],
-    [8, 3],
-  ].every(([offset, y]) => {
-    const direction = new THREE.Vector3(toCenter.x, y - camera.position.y, toCenter.z).addScaledVector(
-      widthAxis,
-      offset,
-    );
-    const range = direction.length();
-    if (range === 0) return false;
-    const ray = new THREE.Raycaster(camera.position, direction.multiplyScalar(1 / range), 0, range);
-    return raycastBuildings(ray, isSolidBuilding).length > 0;
-  });
-}
-
-function placeDataVault() {
-  let point = findVaultSite(activeSection);
-  if (!point) {
-    const { x, z } = activeSection;
-    const bounds = sectionBounds(x, z);
-    activateSection(buildMapSection(x, z, bounds.box, generateMapData(x, z, bounds)));
-    point = findVaultSite(activeSection);
-  }
-  if (!point) throw new Error('No clear street position for the data vault');
-
-  activeSection.vaultSite = point.clone();
-  dataVault = new THREE.Group();
-  dataVault.position.copy(point);
-  dataVault.visible = vaultSiteOutOfSight(point, camera.getWorldDirection(new THREE.Vector3()));
-  const core = new THREE.Mesh(
-    new THREE.DodecahedronGeometry(4.5),
-    new THREE.MeshBasicMaterial({ color: vaultBeaconColor, wireframe: true }),
-  );
-  core.position.y = playerHeight + 1;
-  const beacon = createVaultBeacon();
-  dataVault.userData = { core, beacon, shotTargets: [core, beacon.userData.shell] };
-  dataVault.add(core, beacon);
-  updateVaultBeacon(0);
-  scene.add(dataVault);
-  dataVault.updateMatrixWorld(true);
-}
-
-function updateArenaStatus() {
-  const target = escapeBeam?.userData.site;
-  const distance = target
-    ? Math.ceil(Math.hypot(camera.position.x - target.x, camera.position.z - target.z) / 10) * 10
-    : 0;
-  const vaultReady = dataVault && camera.position.distanceToSquared(dataVault.position) <= vaultRange ** 2;
-  const phase = escaped
-    ? 'Extraction complete'
-    : escapeBeam
-      ? 'Reach the extraction beam'
-      : droppedKey
-        ? 'Pick up the encryption key'
-        : dataVault?.visible === false
-          ? 'Vault pending · Look away or move'
-          : charge >= fullCharge
-            ? vaultReady
-              ? 'Vault in range · Fire'
-              : 'Vault ready · Move closer'
-            : 'Breach data transports to fill the buffer';
-  const keyCount = 'KEYS ' + keysCollected + '/' + arenaRoute.length;
-  const label = keyCount + ' · ' + phase + (target && !escaped ? ' · ' + distance + ' m' : '');
-  const heat =
-    keysCollected >= supervisorUnlockKeys
-      ? 'SUPERVISOR HEAT ' +
-        Math.floor(moonHeat) +
-        '%' +
-        (moonAttack?.phase === 'track' ? ' · TRACKING SIGNAL' : '')
-      : '';
-  if (arenaObjective.textContent !== label) arenaObjective.textContent = label;
-  const depth = hackPenetrationDepth();
-  const hack = hackActive
-    ? 'HACK LIVE · ' +
-      depth +
-      (depth === 1 ? ' BUILDING' : ' BUILDINGS') +
-      ' · −' +
-      (hackMoving ? movingHackBufferDrain : hackBufferDrain) +
-      '%/s'
-    : '';
-  if (hackStatus.textContent !== hack) hackStatus.textContent = hack;
-  if (moonStatus.textContent !== heat) moonStatus.textContent = heat;
-  const patrol = !isDead && !escaped ? airplanes[0]?.userData.surveillance : null;
-  let trace = '';
-  if (escapeBeam && !isDead && !escaped) {
-    trace = 'SKIMMER TRACE · GRIDWIDE';
-  } else if (patrol?.tracing) {
-    const remaining = skimmerTraceTimeout(patrol) - patrol.hiddenTime;
-    const cue =
-      patrol.hiddenTime > 0
-        ? 'STAY DARK ' + remaining.toFixed(1) + ' s'
-        : patrol.groundContact
-          ? 'GROUND RELAY ACTIVE · BREAK SIGHT'
-          : 'EXIT THE CONE OR BREAK SIGHT';
-    trace = 'SKIMMER TRACE · ' + cue;
-  } else if (patrol?.inCone && patrol.cone.visible) {
-    trace = patrol.reacquireTime > 0 ? 'SKIMMER SEARCH · STAY DARK' : 'SKIMMER SWEEP · GET UNDER COVER';
-  }
-  if (patrolStatus.textContent !== trace) patrolStatus.textContent = trace;
-  const enforcement =
-    isDead || escaped || huntingPedestrians === 0
-      ? ''
-      : escapeBeam
-        ? 'WATCHDOG TRACE · GRIDWIDE'
-        : sightedEnforcers > 0
-          ? 'WATCHDOG TRACE · VISUAL ×' + sightedEnforcers
-          : patrol?.tracing && patrol.hiddenTime === 0 && patrol.linkedEnforcers.size > 0
-            ? 'WATCHDOG TRACE · SKIMMER RELAY'
-            : 'WATCHDOG TRACE · CHECKING LAST CONTACT';
-  if (enforcerStatus.textContent !== enforcement) enforcerStatus.textContent = enforcement;
+  audio.playDeath();
 }
 
 function raiseMoonAlert() {
-  if (keysCollected >= supervisorUnlockKeys) {
+  if (state.keysCollected >= supervisorUnlockKeys) {
     sun.visible = true;
-    moonHeat = Math.max(moonHeat, keysCollected * 8);
+    state.moonHeat = Math.max(state.moonHeat, state.keysCollected * 8);
   }
-}
-
-function addHackedBuildingMesh(section) {
-  if (section.hackedBuildingMesh) return;
-  const positions = [];
-  const colors = [];
-  const surfaces = [];
-  const point = new THREE.Vector3();
-  for (const building of section.buildings) {
-    if (buildingsWithHackedMesh.has(building)) continue;
-    const frame = new THREE.WireframeGeometry(building.geometry);
-    const vertices = frame.getAttribute('position');
-    if (vertices.count === 0) {
-      frame.dispose();
-      continue;
-    }
-    const material = highlightedBuildings.get(building)?.originalMaterial ?? building.material;
-    const color = material.emissive ?? material.color;
-    building.updateMatrixWorld(true);
-    for (let index = 0; index < vertices.count; index++) {
-      point.fromBufferAttribute(vertices, index).applyMatrix4(building.matrixWorld);
-      positions.push(point.x, point.y, point.z);
-      colors.push(color.r, color.g, color.b);
-    }
-    frame.dispose();
-    surfaces.push({
-      building,
-      material,
-      offset: material.polygonOffset,
-      factor: material.polygonOffsetFactor,
-      units: material.polygonOffsetUnits,
-    });
-    // Bias the filled triangles so the lines can sit on the same surface.
-    material.polygonOffset = true;
-    material.polygonOffsetFactor = 1;
-    material.polygonOffsetUnits = 1;
-    buildingsWithHackedMesh.add(building);
-  }
-  if (positions.length === 0) return;
-
-  const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(positions), 3));
-  geometry.setAttribute('color', new THREE.BufferAttribute(new Float32Array(colors), 3));
-  const mesh = new THREE.LineSegments(
-    geometry,
-    new THREE.LineBasicMaterial({
-      vertexColors: true,
-      transparent: true,
-      opacity: 0.6,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-    }),
-  );
-  section.group.add(mesh);
-  section.hackedBuildingMesh = { mesh, surfaces };
-}
-
-function removeHackedBuildingMesh(section) {
-  const overlay = section.hackedBuildingMesh;
-  if (!overlay) return;
-  for (const { building, material, offset, factor, units } of overlay.surfaces) {
-    material.polygonOffset = offset;
-    material.polygonOffsetFactor = factor;
-    material.polygonOffsetUnits = units;
-    buildingsWithHackedMesh.delete(building);
-  }
-  disposeObjects([overlay.mesh]);
-  delete section.hackedBuildingMesh;
-}
-
-function wireframeExtractionCity(origin) {
-  for (const section of sections.values()) removeHackedBuildingMesh(section);
-  const footprint = [];
-  const meshSignals = [];
-  let extent = 1;
-  for (const building of buildings) {
-    if (!isSolidBuilding(building)) continue;
-    const oldMaterial = building.material;
-    building.material = new THREE.MeshBasicMaterial({
-      color: oldMaterial.emissive || 0x111111,
-      wireframe: true,
-    });
-    oldMaterial.dispose();
-    building.userData.isCleared = true;
-    const center = building.userData.box.getCenter(new THREE.Vector3());
-    const distance = Math.hypot(center.x - origin.x, center.z - origin.z);
-    extent = Math.max(extent, distance);
-    meshSignals.push({ material: building.material, color: building.material.color.clone(), distance });
-    for (const { x, z, tx, tz, length } of building.userData.collisionEdges) {
-      appendGroundStrip(footprint, x, z, x + tx * length, z + tz * length, 0.8, 0.09);
-    }
-  }
-  if (footprint.length > 0) scene.add(groundOverlay(footprint, 0x91a7ff));
-  decryptionWave = { meshSignals, extent, age: 0, pulseColor: new THREE.Color(0xa4ffec) };
-}
-
-function finishDecryptionWave() {
-  if (!decryptionWave) return;
-  for (const { material, color } of decryptionWave.meshSignals) material.color.copy(color);
-  decryptionWave = null;
-}
-
-function updateDecryptionWave(elapsed) {
-  if (!decryptionWave) return;
-  decryptionWave.age += elapsed;
-  if (decryptionWave.age >= 1.15) {
-    finishDecryptionWave();
-    return;
-  }
-  const { meshSignals, extent, age, pulseColor } = decryptionWave;
-  const band = extent * (age * 1.45 - 0.12);
-  const width = Math.max(25, extent * 0.16);
-  for (const { material, color, distance } of meshSignals) {
-    const glow = Math.max(0, 1 - Math.abs(distance - band) / width);
-    material.color.copy(color).lerp(pulseColor, glow * 0.95);
-  }
-}
-
-function fractureVault() {
-  const origin = dataVault.position.clone();
-  if (vaultBurst) disposeObjects([vaultBurst.group]);
-  disposeObjects([dataVault]);
-  dataVault = null;
-
-  const group = new THREE.Group();
-  group.position.copy(origin);
-  const ring = new THREE.Mesh(new THREE.RingGeometry(0.93, 1, 48), glowMaterial(0xffd583, 0.9));
-  ring.rotation.x = -Math.PI / 2;
-  ring.position.y = 0.16;
-  const flash = new THREE.Mesh(
-    new THREE.CylinderGeometry(1.8, 5, 1, 6, 1, true),
-    glowMaterial(0xffe9ab, 0.8),
-  );
-  const geometry = new THREE.BufferGeometry();
-  const position = new THREE.BufferAttribute(new Float32Array(60 * 3), 3);
-  geometry.setAttribute('position', position);
-  const shards = new THREE.Points(
-    geometry,
-    new THREE.PointsMaterial({
-      color: 0xffda8a,
-      size: 2.6,
-      transparent: true,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-    }),
-  );
-  shards.frustumCulled = false;
-  const velocity = [];
-  for (let i = 0; i < position.array.length; i += 3) {
-    const angle = Math.random() * Math.PI * 2;
-    const speed = 12 + Math.random() * 47;
-    velocity.push(Math.cos(angle) * speed, 14 + Math.random() * 43, Math.sin(angle) * speed);
-  }
-  group.add(ring, flash, shards);
-  scene.add(group);
-  vaultBurst = { group, ring, flash, shards, position, velocity, age: 0 };
-  updateVaultBurst(0);
-  playVaultFracture();
-  return origin;
-}
-
-function updateKeyPickup(step) {
-  if (!droppedKey || isDead || syncing || escaped || !retryMapButton.hidden) return;
-  const effect = droppedKey.userData;
-  effect.pickupDelay = Math.max(0, effect.pickupDelay - step);
-  if (effect.pickupDelay > 0) return;
-  const { x, z } = droppedKey.position;
-  if (Math.hypot(camera.position.x - x, camera.position.z - z) > keyPickupRadius) return;
-  const next = arenaRoute[keysCollected + 1];
-  if (next) expandMap(next.x, next.z);
-  else beginEscape();
-}
-
-function takeDroppedKey() {
-  disposeObjects([droppedKey]);
-  droppedKey = null;
-  charge = Math.min(fullCharge, charge + keyBufferReward);
-  clearTimeout(breachOverlayTimeout);
-  breachOverlay.hidden = true;
-  void breachOverlay.offsetWidth;
-  breachOverlay.hidden = false;
-  breachOverlayTimeout = setTimeout(() => {
-    breachOverlay.hidden = true;
-  }, 1150);
-  playPickup();
-}
-
-function updateVaultBurst(elapsed) {
-  if (!vaultBurst) return;
-  const { group, ring, flash, shards, position, velocity } = vaultBurst;
-  vaultBurst.age += elapsed;
-  const age = vaultBurst.age;
-  const progress = age / 1.1;
-  if (progress >= 1) {
-    disposeObjects([group]);
-    vaultBurst = null;
-    return;
-  }
-  const fade = 1 - progress;
-  ring.scale.setScalar(4 + 58 * (1 - fade ** 3));
-  ring.material.opacity = 0.9 * fade ** 1.8;
-  flash.scale.y = 24 + 68 * progress;
-  flash.position.y = flash.scale.y / 2;
-  flash.material.opacity = 0.8 * fade ** 5;
-  shards.material.opacity = fade;
-  for (let i = 0; i < velocity.length; i += 3) {
-    position.array[i] = velocity[i] * age;
-    position.array[i + 1] = Math.max(0.2, 6 + velocity[i + 1] * age - 30 * age * age);
-    position.array[i + 2] = velocity[i + 2] * age;
-  }
-  position.needsUpdate = true;
-}
-
-function showKeyPickup() {
-  const progress =
-    keysCollected === 1
-      ? 'HACK UNLOCKED · YOUR SHOTS NOW PIERCE ONE BUILDING'
-      : 'KEY ' +
-        keysCollected +
-        '/' +
-        arenaRoute.length +
-        ' TAKEN · Hack now pierces up to ' +
-        hackPenetrationDepth() +
-        ' buildings per shot.';
-  showMessage(progress + ' · ' + sectorCues[keysCollected], objectiveMessageDuration);
-}
-
-function beginEscape() {
-  const { point: site, radius } = extractionSite;
-  if (hackActive) setHackActive(false);
-  keysCollected++;
-  clearBuildingHighlight();
-  addHackedBuildingMesh(activeSection);
-  takeDroppedKey();
-  escapeBeam = createEscapeBeam(site, radius);
-  updateEscapeBeam(escapeBeam, 0);
-  scene.add(escapeBeam);
-  startExtractionPursuit();
-  moonHeat = Math.max(moonHeat, 82);
-  clearMoonStrike();
-  moonStrikeProgress = 0.65;
-  raiseMoonAlert();
-  updateChargeMeter();
-  showMessage('ALL NINE KEYS SECURED · GRIDWIDE TRACE · REACH THE EXTRACTION BEAM', objectiveMessageDuration);
-}
-
-function hitDataVault() {
-  if (!dataVault || !retryMapButton.hidden || isDead || syncing || escaped) return;
-  alertEnforcersNear(dataVault.position);
-  if (charge < fullCharge) {
-    showMessage('Vault sealed. Fill the Decrypt Buffer before you fire.');
-    return;
-  }
-  if (camera.position.distanceToSquared(dataVault.position) > vaultRange * vaultRange) {
-    showMessage('Move closer to the vault.');
-    return;
-  }
-  charge = 0;
-  if (hackActive) setHackActive(false);
-  droppedKey = createDroppedKey(fractureVault());
-  scene.add(droppedKey);
-  updateChargeMeter();
-  showMessage('Vault cracked. Pick up the encryption key.', objectiveMessageDuration);
 }
 
 function clearMoonStrike(keepBlast = false) {
-  moonAttack = null;
+  state.moonAttack = null;
   supervisorLockAlert.hidden = true;
   if (moonRing) moonRing.visible = false;
   if (moonBlast && !keepBlast) moonBlast.root.visible = false;
@@ -2112,16 +825,16 @@ function fireMoonBlast(target, radius = moonStrikeRadius) {
 }
 
 function updateMoon(step) {
-  if (keysCollected < supervisorUnlockKeys) return;
-  const extracting = Boolean(escapeBeam);
-  if (extracting) moonHeat = Math.min(100, moonHeat + 5 * step);
+  if (state.keysCollected < supervisorUnlockKeys) return;
+  const extracting = Boolean(state.escapeBeam);
+  if (extracting) state.moonHeat = Math.min(100, state.moonHeat + 5 * step);
 
-  if (!moonAttack) {
+  if (!state.moonAttack) {
     // Apply current heat even during a cooldown that started at a lower heat.
-    const cooldown = 9.5 - moonHeat * 0.075 - (extracting ? 0.85 : 0);
-    moonStrikeProgress += step / cooldown;
-    if (moonStrikeProgress < 1) return;
-    moonStrikeProgress = 0;
+    const cooldown = 9.5 - state.moonHeat * 0.075 - (extracting ? 0.85 : 0);
+    state.moonStrikeProgress += step / cooldown;
+    if (state.moonStrikeProgress < 1) return;
+    state.moonStrikeProgress = 0;
     if (!moonRing) {
       moonRing = new THREE.Mesh(
         new THREE.RingGeometry(moonStrikeRadius - 1.2, moonStrikeRadius, 36),
@@ -2135,240 +848,34 @@ function updateMoon(step) {
     moonRing.material.color.setHex(0xffa167);
     const radius = extracting ? extractionStrikeRadius : moonStrikeRadius;
     moonRing.scale.setScalar(radius / moonStrikeRadius);
-    const trackTime = firstMoonLock && !extracting ? 1.25 : 0.75 - moonHeat * 0.002;
-    moonAttack = { phase: 'track', time: trackTime, radius };
+    const trackTime = firstMoonLock && !extracting ? 1.25 : 0.75 - state.moonHeat * 0.002;
+    state.moonAttack = { phase: 'track', time: trackTime, radius };
     return;
   }
 
-  moonAttack.time -= step;
-  if (moonAttack.phase === 'track') {
+  state.moonAttack.time -= step;
+  if (state.moonAttack.phase === 'track') {
     moonRing.position.set(camera.position.x, 0.18, camera.position.z);
-    if (moonAttack.time <= 0) {
-      moonAttack.phase = 'lock';
-      moonAttack.time = extracting ? 0.72 : firstMoonLock ? 1.2 : 0.85;
+    if (state.moonAttack.time <= 0) {
+      state.moonAttack.phase = 'lock';
+      state.moonAttack.time = extracting ? 0.72 : firstMoonLock ? 1.2 : 0.85;
       firstMoonLock = false;
       moonRing.material.color.setHex(0xff2020);
       supervisorLockAlert.hidden = false;
-      playMoonWarning(moonAttack.time);
+      audio.playMoonWarning(state.moonAttack.time);
     }
-  } else if (moonAttack.time <= 0 && moonAttack.phase === 'lock') {
+  } else if (state.moonAttack.time <= 0 && state.moonAttack.phase === 'lock') {
     supervisorLockAlert.hidden = true;
     const target = moonRing.position;
-    const radius = moonAttack.radius;
+    const radius = state.moonAttack.radius;
     fireMoonBlast(target, radius);
-    moonAttack = { phase: 'beam', time: 0.3 };
+    state.moonAttack = { phase: 'beam', time: 0.3 };
     if (Math.hypot(camera.position.x - target.x, camera.position.z - target.z) < radius) {
       reducePlayerHealth(25);
     }
-  } else if (moonAttack.time <= 0) {
+  } else if (state.moonAttack.time <= 0) {
     clearMoonStrike(true);
   }
-}
-
-function showExtractionReport() {
-  const network = document.getElementById('extractionNetwork');
-  network.replaceChildren();
-  const tiles = arenaRoute.map(({ x, z }, index) => ({
-    x,
-    z,
-    left: 50 - x * 17 + z * 10,
-    top: 50 + x * 12 + z * 24,
-    delay: index * 85,
-  }));
-  for (let index = 0; index < tiles.length; index++) {
-    const tile = tiles[index];
-    for (const neighbor of tiles.slice(index + 1)) {
-      if (Math.abs(tile.x - neighbor.x) + Math.abs(tile.z - neighbor.z) !== 1) continue;
-      const link = document.createElement('span');
-      const dx = tile.left - neighbor.left;
-      const dy = (tile.top - neighbor.top) / 2;
-      link.className = 'extraction-link';
-      link.style.left = neighbor.left + '%';
-      link.style.top = neighbor.top + '%';
-      link.style.width = Math.hypot(dx, dy) + '%';
-      link.style.setProperty('--link-angle', Math.atan2(dy, dx) + 'rad');
-      link.style.setProperty('--unlock-at', neighbor.delay + 'ms');
-      network.appendChild(link);
-    }
-  }
-  for (const tile of tiles) {
-    const node = document.createElement('span');
-    node.className = 'extraction-node';
-    node.style.left = tile.left + '%';
-    node.style.top = tile.top + '%';
-    node.style.setProperty('--unlock-at', tile.delay + 'ms');
-    network.appendChild(node);
-  }
-  extractionReport.hidden = false;
-}
-
-function updateEscape() {
-  if (!escapeBeam || isDead || syncing || escaped) return;
-  const point = escapeBeam.userData.site;
-  if (Math.hypot(camera.position.x - point.x, camera.position.z - point.z) > escapeBeam.userData.radius)
-    return;
-
-  escaped = true;
-
-  clearMoonStrike();
-  clearBuildingHighlight();
-  if (document.pointerLockElement) document.exitPointerLock();
-  for (const id of ['reticle', 'controls', 'gameOver', 'info', 'chargeMeter', 'health']) {
-    document.getElementById(id).style.display = 'none';
-  }
-  document.getElementById('message').style.opacity = '0';
-  arenaStatus.hidden = scanOverlay.hidden = breachOverlay.hidden = true;
-  if (scanPassages) scanPassages.visible = false;
-  stopAudio();
-  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-    wireframeExtractionCity(point);
-    finishDecryptionWave();
-    openingBackdrop.hidden = false;
-    showExtractionReport();
-    playVictoryMusic();
-  } else {
-    startExtractionSequence(point);
-  }
-}
-
-function createExtractionDeparture() {
-  const origin = camera.position.clone();
-  origin.y = 0;
-  const group = new THREE.Group();
-  group.position.copy(origin);
-
-  const ring = new THREE.Mesh(new THREE.RingGeometry(0.91, 1, 40), glowMaterial(0xc4fff4, 0));
-  ring.rotation.x = -Math.PI / 2;
-  ring.position.y = 0.16;
-  const streak = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.45, 1.1, 1, 12, 1, true),
-    glowMaterial(0xe0fff8, 0),
-  );
-  group.add(ring, streak);
-  scene.add(group);
-
-  const bearing = camera.rotation.y + 0.65;
-  let eye = origin.clone().add(new THREE.Vector3(0, 16, 2));
-  for (const turn of [0, Math.PI / 2, -Math.PI / 2, Math.PI]) {
-    const angle = bearing + turn;
-    const candidate = origin.clone().add(new THREE.Vector3(Math.sin(angle) * 9, 7, Math.cos(angle) * 9));
-    if (!siteClear(candidate, 1)) continue;
-    eye = candidate;
-    break;
-  }
-  return { group, ring, streak, origin, eye, burst: false };
-}
-
-function updateExtractionDeparture(departure, shotCamera, age) {
-  const { origin, eye, ring, streak } = departure;
-  shotCamera.position.copy(eye);
-  shotCamera.lookAt(origin.x, origin.y + 2.3, origin.z);
-  if (age >= extractionBurstTime && !departure.burst) {
-    departure.burst = true;
-    wireframeExtractionCity(origin);
-    playDeparture();
-  }
-  const progress = Math.min(1, Math.max(0, (age - extractionBurstTime) / 0.51));
-  ring.scale.setScalar(1.7 + 15 * progress);
-  ring.material.opacity = departure.burst ? 0.88 * (1 - progress) ** 2 : 0.36;
-  streak.scale.y = 5 + progress * 28;
-  streak.position.y = streak.scale.y / 2;
-  streak.material.opacity = departure.burst ? 0.94 * (1 - progress) ** 3 : 0;
-  renderer.render(scene, shotCamera);
-}
-
-function startExtractionSequence(site) {
-  let heroSign;
-  let nearestDistance = Infinity;
-  for (const ad of neonAds) {
-    const distance = ad.position.distanceToSquared(site);
-    if (distance >= nearestDistance) continue;
-    nearestDistance = distance;
-    heroSign = ad;
-  }
-  const focus = heroSign?.position.clone() ?? site.clone();
-  const bearing = (heroSign?.rotation.y ?? 0.85) + 0.28;
-  const shotCamera = new THREE.PerspectiveCamera(52, camera.aspect, 0.1, 10000);
-  const sweep = new THREE.Group();
-  const column = new THREE.Mesh(
-    new THREE.CylinderGeometry(2, 32, 1, 24, 1, true),
-    glowMaterial(0xff3553, 0.18),
-  );
-  const ring = new THREE.Mesh(new THREE.RingGeometry(30, 32, 40), glowMaterial(0xff566c, 0.74));
-  ring.rotation.x = -Math.PI / 2;
-  ring.position.y = 0.2;
-  sweep.add(column, ring);
-  sweep.visible = false;
-  scene.add(sweep);
-  escapeBeam.visible = false;
-  extractionFlash.hidden = false;
-  const departure = createExtractionDeparture();
-  extractionSequence = {
-    shotCamera,
-    sweep,
-    column,
-    ring,
-    focus,
-    bearing,
-    departure,
-    age: 0,
-    gridVisible: false,
-    musicPlaying: false,
-  };
-}
-
-function updateExtractionSequence(elapsed) {
-  const shot = extractionSequence;
-  shot.age += elapsed;
-  const { age, focus, shotCamera, sweep, column, ring } = shot;
-  updateDecryptionWave(elapsed);
-  if (age < extractionDepartureTime) {
-    updateExtractionDeparture(shot.departure, shotCamera, age);
-    return;
-  }
-  if (shot.departure) {
-    disposeObjects([shot.departure.group]);
-    shot.departure = null;
-    extractionFlash.hidden = true;
-    sweep.visible = true;
-  }
-  if (age >= 1.25 && !shot.musicPlaying) {
-    shot.musicPlaying = true;
-    playVictoryMusic();
-  }
-  if (age >= 2.35 && !shot.gridVisible) {
-    shot.gridVisible = true;
-    openingBackdrop.classList.add('extraction-outro');
-    openingBackdrop.hidden = false;
-  }
-  if (age >= 3.15) {
-    disposeObjects([sweep]);
-    extractionSequence = null;
-    showExtractionReport();
-    return;
-  }
-
-  const angle = shot.bearing + age * 0.14;
-  const distance = 155 + age * 7;
-  shotCamera.position.set(
-    focus.x + Math.sin(angle) * distance,
-    Math.max(90, focus.y + 38 + 7 * age),
-    focus.z + Math.cos(angle) * distance,
-  );
-  shotCamera.lookAt(focus.x, Math.max(24, focus.y - 16), focus.z);
-
-  sweep.position.set(focus.x + (age - 1.55) * 66, 0, focus.z - 35);
-  const toSupervisor = sun.position.clone().sub(sweep.position);
-  column.position.copy(toSupervisor).multiplyScalar(0.5);
-  column.scale.y = toSupervisor.length();
-  column.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), toSupervisor.normalize());
-  const pulse = Math.sin(Math.PI * Math.min(age / 2.55, 1));
-  column.material.opacity = 0.24 * pulse;
-  ring.material.opacity = 0.85 * pulse;
-
-  const power = Math.min(1, (age - extractionDepartureTime) / 0.85);
-  updateHoloads(shotCamera.position, age, elapsed, power);
-  renderer.render(scene, shotCamera);
 }
 
 const syncOverlay = document.getElementById('gameOver');
@@ -2377,9 +884,10 @@ const expandMap = createSectorSync({
   prepare: prepareNextSector,
   commit: finishSector,
   pause(paused) {
-    syncing = paused;
-    updateReticleVisibility();
+    state.syncing = paused;
+    hud.updateReticleVisibility();
     syncOverlay.style.display = paused ? 'block' : 'none';
+    syncOverlay.classList.toggle('syncing', paused);
   },
   showLoading() {
     syncOverlay.style.color = '#8cffe8';
@@ -2400,64 +908,69 @@ const expandMap = createSectorSync({
 });
 
 function prepareNextSector(section) {
-  const previous = activeSection;
+  const previous = state.activeSection;
   const id = sectionKey(section.x, section.z);
-  const oldCars = cars;
-  const oldPlanes = airplanes;
-  const oldCount = pedestrians.length;
-  const oldSupplyTimer = transportSupplyTimer;
-  const tracing = airplanes.find((plane) => plane.userData.surveillance?.tracing);
+  const oldCars = state.cars;
+  const oldPlanes = state.airplanes;
+  const oldCount = state.pedestrians.length;
+  const oldSupplyTimer = state.transportSupplyTimer;
+  const tracing = state.airplanes.find((plane) => plane.userData.surveillance?.tracing);
   const patrol = tracing?.userData.surveillance;
   const oldRoute = patrol && { route: patrol.route, waypoint: patrol.waypoint };
-  cars = [];
-  airplanes = tracing ? [tracing] : [];
+  state.cars = [];
+  state.airplanes = tracing ? [tracing] : [];
   // Setup runs synchronously while paused. The next sector's layout and
   // difficulty depend on its route index.
   try {
     activateSection(section);
-    placeDataVault();
-    spawnSectionTraffic(activeSection);
-    addHackedBuildingMesh(previous);
+    progression.placeDataVault();
+    spawnSectionTraffic(state.activeSection);
+    decryptSector(previous);
   } catch (error) {
-    if (dataVault) disposeObjects([dataVault]);
-    dataVault = null;
-    disposeObjects([...cars, ...airplanes.filter((p) => p !== tracing), ...pedestrians.splice(oldCount)]);
-    transportSupplyTimer = oldSupplyTimer;
-    cars = oldCars;
-    airplanes = oldPlanes;
+    if (state.dataVault) disposeObjects([state.dataVault]);
+    state.dataVault = null;
+    disposeObjects([
+      ...state.cars,
+      ...state.airplanes.filter((p) => p !== tracing),
+      ...state.pedestrians.splice(oldCount),
+    ]);
+    state.transportSupplyTimer = oldSupplyTimer;
+    state.cars = oldCars;
+    state.airplanes = oldPlanes;
     if (patrol) Object.assign(patrol, oldRoute);
     const failed = sections.get(id);
     if (failed) {
       sections.delete(id);
       releaseSection(failed);
     }
-    activeSection = previous;
+    state.activeSection = previous;
     rebuildSectionWalls();
-    rebuildRoadIndex(roads);
+    rebuildRoadIndex(state.roads);
     mapAttribution.hidden = ![...sections.values()].some((tile) => tile.fromOpenStreetMap);
     throw error;
   }
-  return { removed: [...oldCars, ...oldPlanes.filter((p) => p !== tracing)] };
+  return { previous, removed: [...oldCars, ...oldPlanes.filter((p) => p !== tracing)] };
 }
 
-function finishSector({ removed }) {
-  takeDroppedKey();
-  keysCollected++;
+function finishSector({ previous, removed }) {
+  if (!reducedMotion.matches) {
+    const passage = openIce(previous, state.activeSection);
+    passages.push(passage);
+    scene.add(passage);
+  }
+  progression.takeDroppedKey();
+  state.keysCollected++;
   clearMoonStrike();
   clearBuildingHighlight();
-  if (hackActive) setHackActive(false);
-  for (const entity of removed) {
-    const { x, y, z } = entity.position;
-    addExplosionVisual(x, y, z, 5);
-  }
+  if (state.hackActive) setHackActive(false);
   disposeObjects(removed);
-  if (keysCollected === 1) {
+  if (state.keysCollected === 1) {
     flyButton.classList.remove('locked');
-    document.getElementById('hackShortcut').textContent = 'F Hack';
+    document.getElementById('hackShortcut').textContent = 'Hack';
   }
-  updateChargeMeter();
+  hud.updateChargeMeter();
   raiseMoonAlert();
-  showKeyPickup();
+  progression.showKeyPickup();
 }
 
 function isSolidBuilding(building) {
@@ -2465,11 +978,11 @@ function isSolidBuilding(building) {
 }
 
 function hackPenetrationDepth() {
-  return keysCollected;
+  return state.keysCollected;
 }
 
 function findShotBlocker(ray, pierced = new Set()) {
-  const depth = hackActive ? hackPenetrationDepth() : 0;
+  const depth = state.hackActive ? hackPenetrationDepth() : 0;
   for (const hit of raycastBuildings(ray, (building) => !building.userData.isCleared)) {
     if (hit.object.userData.isWall) return hit;
     if (pierced.has(hit.object)) continue;
@@ -2480,15 +993,18 @@ function findShotBlocker(ray, pierced = new Set()) {
 }
 
 function shoot() {
-  playLaserSound();
+  if (state.birdViewActive) return;
+  if (!reducedMotion.matches)
+    document.getElementById('reticle').animate([{ scale: '1.4' }, { scale: '1' }], { duration: 140 });
+  audio.playLaserSound();
   const forwardDir = camera.getWorldDirection(new THREE.Vector3());
   const localOffset = new THREE.Vector3(playerLaserOriginX, playerLaserOriginY, playerLaserOriginZ);
   const origin = camera.position.clone().add(localOffset.applyQuaternion(camera.quaternion));
 
   // Aim from the reticle, and draw the beam from the offset muzzle.
   const ray = new THREE.Raycaster(camera.position, forwardDir, 0, playerShotRange);
-  const vaultTargets = dataVault?.visible ? dataVault.userData.shotTargets : [];
-  const targets = [...cars, ...pedestrians, ...vaultTargets];
+  const vaultTargets = state.dataVault?.visible ? state.dataVault.userData.shotTargets : [];
+  const targets = [...state.cars, ...state.pedestrians, ...vaultTargets];
   const target = ray.intersectObjects(targets, true)[0];
   ray.far = target?.distance ?? playerShotRange;
   const blocker = findShotBlocker(ray);
@@ -2518,17 +1034,27 @@ function shoot() {
   const direction = new THREE.Vector3().subVectors(laserEndPoint, origin).normalize();
   const length = origin.distanceTo(laserEndPoint);
   const midpoint = new THREE.Vector3().addVectors(origin, direction.clone().multiplyScalar(length / 2));
-  const laserGeometry = new THREE.CylinderGeometry(0.2, 0.2, length, 8);
+  const laserGeometry = new THREE.CylinderGeometry(0.06, 0.04, length, 8);
   const laserMaterial = new THREE.MeshBasicMaterial({ color: 0x9ffff0 });
   const laser = new THREE.Mesh(laserGeometry, laserMaterial);
   laser.position.copy(midpoint);
   const quaternion = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), direction);
   laser.setRotationFromQuaternion(quaternion);
   scene.add(laser);
-  setTimeout(() => disposeObjects([laser]), 500);
+  setTimeout(() => disposeObjects([laser]), 145);
 
+  if (hitTarget && !reducedMotion.matches)
+    document.getElementById('reticle').animate(
+      [
+        { rotate: '45deg', color: '#ffdf84' },
+        { rotate: '45deg', color: '#fff' },
+      ],
+      { duration: 190 },
+    );
+  if (!hitTarget && blocker)
+    addExplosionVisual(laserEndPoint.x, laserEndPoint.y, laserEndPoint.z, 0.9, 0x9fffea);
   if (vaultTargets.includes(hitTarget)) {
-    hitDataVault();
+    progression.hitDataVault();
     return;
   }
 
@@ -2537,20 +1063,20 @@ function shoot() {
     while (obj && !obj.userData.type && obj.parent) obj = obj.parent;
     if (obj && ['car', 'pedestrian'].includes(obj.userData.type)) {
       const hitPosition = obj.position.clone();
-      alertEnforcersNear(hitPosition, hitPosition, obj);
+      surveillance.alertEnforcersNear(hitPosition, hitPosition, obj);
 
       if (obj.userData.type === 'car') {
         disposeObjects([obj]);
-        const idx = cars.indexOf(obj);
-        if (idx > -1) cars.splice(idx, 1);
+        const idx = state.cars.indexOf(obj);
+        if (idx > -1) state.cars.splice(idx, 1);
         showTransportExplosion(obj.position.x, obj.position.y, obj.position.z);
         regenerateHealth(2);
-        charge = Math.min(fullCharge, charge + transportCharge);
-        updateChargeMeter();
+        state.charge = Math.min(fullCharge, state.charge + transportCharge);
+        hud.updateChargeMeter();
       } else if (obj.userData.type === 'pedestrian') {
         disposeObjects([obj]);
-        const idx = pedestrians.indexOf(obj);
-        if (idx > -1) pedestrians.splice(idx, 1);
+        const idx = state.pedestrians.indexOf(obj);
+        if (idx > -1) state.pedestrians.splice(idx, 1);
         createPedestrianExplosion(obj.position.x, obj.position.y, obj.position.z);
       }
     }
@@ -2558,28 +1084,27 @@ function shoot() {
 }
 
 function updateTraffic() {
-  if (syncing || escaped) return;
+  if (state.syncing || state.escaped) return;
 
-  // Update cars
-  cars.forEach((car) => moveTransport(car, sections, carElevation));
+  traffic.updateTransports();
 
   // Update pedestrians
-  pedestrians = pedestrians.filter((ped) => {
+  state.pedestrians = state.pedestrians.filter((ped) => {
     if (ped.userData.bounceVelocity.lengthSq() > 1e-6) {
       const next = ped.position.clone().add(ped.userData.bounceVelocity);
       ped.position.copy(checkBuildingCollisions(ped.position, next, ped.userData.radius));
       ped.userData.bounceVelocity.multiplyScalar(0.9);
     }
 
-    if (!isDead) updateEnforcerPursuit(ped, simulationStep);
+    if (!state.isDead) surveillance.updateEnforcerPursuit(ped, simulationStep);
     const pursuit = ped.userData.pursuit;
     let moveDir;
-    if (pursuit && !isDead) {
+    if (pursuit && !state.isDead) {
       ped.userData.speed = angryPedestrianSpeed;
       const target = pursuit.searchPoint ?? pursuit.lastKnown;
       if (ped.position.distanceToSquared(target) <= 3 ** 2) {
         moveDir = new THREE.Vector3();
-      } else if (escapeBeam) {
+      } else if (state.escapeBeam) {
         if (!pursuit.steering) {
           pursuit.steering = new THREE.Vector3(target.x - ped.position.x, 0, target.z - ped.position.z)
             .normalize()
@@ -2660,7 +1185,7 @@ function updateTraffic() {
     // Pedestrian collision detection with other pedestrians
     const collisionThresholdSquared = (ped.userData.radius * 2) ** 2;
     let hasCollided = false;
-    for (let otherPed of pedestrians) {
+    for (let otherPed of state.pedestrians) {
       if (otherPed === ped) continue;
       if (ped.position.distanceToSquared(otherPed.position) < collisionThresholdSquared) {
         hasCollided = true;
@@ -2691,7 +1216,7 @@ function updateTraffic() {
     ped.lookAt(targetPos.x, ped.position.y, targetPos.z);
 
     let canMove = true;
-    cars.forEach((car) => {
+    state.cars.forEach((car) => {
       const d = ped.position.distanceTo(car.position);
       if (d < 5) {
         canMove = false;
@@ -2709,22 +1234,9 @@ function updateTraffic() {
       return false;
     }
 
-    if (canMove && !hasCollided) {
-      ped.userData.walkCycle += ped.userData.speed;
-      const swing = Math.sin(ped.userData.walkCycle);
-      ped.children.forEach((child) => {
-        if (child.userData.isArm) {
-          child.rotation.x = child.userData.isLeft ? -swing * 0.5 : swing * 0.5;
-          if (child.children[0]) child.children[0].rotation.x = -swing * 0.3;
-        } else if (child.userData.isLeg) {
-          child.rotation.x = (child.userData.isLeft ? 1 : -1) * swing * 0.5;
-          if (child.children[0]) child.children[0].rotation.x = -swing * 0.3;
-        }
-      });
-    }
-
+    poseWatchdog(ped, canMove && !hasCollided, playerDist);
     // Pedestrian shooting logic
-    if (pursuit?.seeing && !isDead) {
+    if (pursuit?.seeing && !state.isDead) {
       ped.userData.shootTimer += 1;
       if (ped.userData.shootTimer >= pedestrianShootingInterval) {
         ped.userData.shootTimer = 0;
@@ -2747,12 +1259,15 @@ function updateTraffic() {
         if (intersects.length > 0 && intersects[0].distance < distanceToPlayer) {
           return true; // Shot blocked by a building
         }
-        if (dataVault?.visible && raycaster.intersectObjects(dataVault.userData.shotTargets, false).length) {
+        if (
+          state.dataVault?.visible &&
+          raycaster.intersectObjects(state.dataVault.userData.shotTargets, false).length
+        ) {
           return true;
         }
 
         // Play laser sound and create laser visual
-        playLaserSound(true);
+        audio.playLaserSound(true);
         const laserEndOffset = 1.0;
         const offsetDirection = direction.clone().multiplyScalar(-1);
         const laserEndPoint = camera.position.clone().add(offsetDirection.multiplyScalar(laserEndOffset));
@@ -2773,67 +1288,28 @@ function updateTraffic() {
         }
 
         // Alert nearby pedestrians
-        alertEnforcersNear(ped.position, camera.position, ped);
+        surveillance.alertEnforcersNear(ped.position, camera.position, ped);
       }
     }
     return true;
   });
 
-  checkCarCollisions();
-
-  // Update airplanes
-  airplanes.forEach((airplane) => {
-    if (airplane.userData.surveillance) {
-      if (!isDead) updateSurveillancePatrol(airplane, simulationStep);
-      return;
-    }
-    const moveDir = airplane.userData.direction.clone();
-    const step = airplane.userData.speed;
-
-    if (
-      airplane.position.x <= cityBounds.min.x ||
-      airplane.position.x >= cityBounds.max.x ||
-      airplane.position.z <= cityBounds.min.z ||
-      airplane.position.z >= cityBounds.max.z
-    ) {
-      airplane.userData.direction.multiplyScalar(-1);
-      airplane.rotation.y += Math.PI;
-      airplane.position.x = Math.max(
-        cityBounds.min.x + 1,
-        Math.min(cityBounds.max.x - 1, airplane.position.x),
-      );
-      airplane.position.z = Math.max(
-        cityBounds.min.z + 1,
-        Math.min(cityBounds.max.z - 1, airplane.position.z),
-      );
-    } else {
-      airplane.position.add(moveDir.multiplyScalar(step));
-    }
-
-    airplane.position.y = airplaneAltitude;
-  });
-  if (escapeBeam && !isDead) {
-    extractionSweepTimer = Math.max(0, extractionSweepTimer - simulationStep);
-    if (extractionSweepTimer === 0 && airplanes.some((airplane) => airplane.userData.surveillance?.inCone)) {
-      playSkimmerSweep();
-      extractionSweepTimer = 0.45;
-    }
-  }
-
-  const wasHunting = huntingPedestrians > 0;
-  huntingPedestrians = 0;
-  sightedEnforcers = 0;
-  for (const enforcer of pedestrians) {
+  traffic.checkCarCollisions();
+  surveillance.updateAirplanes();
+  const wasHunting = state.huntingPedestrians > 0;
+  state.huntingPedestrians = 0;
+  state.sightedEnforcers = 0;
+  for (const enforcer of state.pedestrians) {
     if (!enforcer.userData.pursuit) continue;
-    huntingPedestrians++;
-    if (enforcer.userData.pursuit.seeing) sightedEnforcers++;
+    state.huntingPedestrians++;
+    if (enforcer.userData.pursuit.seeing) state.sightedEnforcers++;
   }
-  if (huntingPedestrians > 0 && !wasHunting) {
-    showMessage('Watchdogs are tracing you. Break sight and turn off the street.');
-    playEnforcerSignal(true);
-  } else if (huntingPedestrians === 0 && wasHunting) {
-    showMessage('Watchdog trace dropped.');
-    playEnforcerSignal(false);
+  if (state.huntingPedestrians > 0 && !wasHunting) {
+    hud.showMessage('Watchdogs are tracing you. Break sight and turn off the street.');
+    audio.playEnforcerSignal(true);
+  } else if (state.huntingPedestrians === 0 && wasHunting) {
+    hud.showMessage('Watchdog trace dropped.');
+    audio.playEnforcerSignal(false);
   }
 }
 
@@ -2842,8 +1318,7 @@ function updateExplosions() {
   for (let i = explosions.length - 1; i >= 0; i--) {
     const explosion = explosions[i];
     const elapsed = (currentTime - explosion.userData.startTime) / 1000;
-    explosion.scale.setScalar(1 + elapsed * 2);
-    explosion.material.opacity = Math.max(0, 0.8 - elapsed);
+    explosion.material.uniforms.age.value = elapsed / 0.5;
     if (elapsed > 0.5) {
       disposeObjects([explosion]);
       explosions.splice(i, 1);
@@ -2851,147 +1326,55 @@ function updateExplosions() {
   }
 }
 
-let hackActive = false;
-let hackMoving = false;
-
 function setHackActive(active) {
   if (active && hackPenetrationDepth() === 0) return;
-  hackActive = active;
-  hackMoving = false;
+  state.hackActive = active;
+  document.body.classList.toggle('hack', active);
+  state.hackMoving = false;
   flyButton.classList.toggle('active', active);
   if (!active) {
     camera.position.y = playerHeight;
     clearBuildingHighlight();
   }
-  updateReticleVisibility();
+  hud.updateReticleVisibility();
 }
 
 function toggleHack() {
   if (hackPenetrationDepth() === 0) {
-    showMessage('Hack locked. Secure the first encryption key.');
-  } else if (!hackActive && charge <= 0) {
-    showMessage('Hack offline. Breach a data transport to refill the buffer.');
+    hud.showMessage('Hack locked. Secure the first encryption key.');
+  } else if (!state.hackActive && state.charge <= 0) {
+    hud.showMessage('Hack offline. Breach a data transport to refill the buffer.');
   } else {
-    setHackActive(!hackActive);
+    setHackActive(!state.hackActive);
   }
 }
 
-function updateReticleVisibility() {
-  const visible = gameplayReady && !isDead && !syncing && !escaped && !birdViewActive;
-  document.getElementById('reticle').style.display = visible ? 'block' : 'none';
-}
-
-function projectOntoScan(point) {
-  const projected = point.clone().project(birdCamera);
-  return {
-    x: ((projected.x + 1) * window.innerWidth) / 2,
-    y: ((1 - projected.y) * window.innerHeight) / 2,
-  };
-}
-
-function updateScanOverlay() {
-  const visible = gameplayReady && birdViewActive && !isDead && !syncing && !escaped;
-  scanOverlay.hidden = !visible;
-  if (scanPassages) scanPassages.visible = visible;
-  if (!visible) return;
-
-  birdCamera.updateMatrixWorld(true);
-  const playerPoint = camera.position.clone();
-  playerPoint.y = 0;
-  const forward = new THREE.Vector3(-Math.sin(camera.rotation.y), 0, -Math.cos(camera.rotation.y));
-  const player = projectOntoScan(playerPoint);
-  const facing = projectOntoScan(playerPoint.clone().addScaledVector(forward, 35));
-  const heading = Math.atan2(facing.x - player.x, player.y - facing.y);
-  scanHeading.style.transform = `translate(${player.x}px, ${player.y}px) translate(-50%, -50%) rotate(${heading}rad)`;
-
-  const point = escapeBeam?.userData.site ?? droppedKey?.position ?? dataVault?.position;
-  scanTarget.hidden = !point;
-  const target = point ? projectOntoScan(point) : null;
-  if (target) {
-    const label = escapeBeam
-      ? 'EXTRACTION POINT'
-      : (droppedKey ? 'ENCRYPTION KEY · ' : 'VAULT · ') + activeSection.corporation.name;
-    if (scanTarget.textContent !== label) scanTarget.textContent = label;
-    scanTarget.classList.toggle('extraction', !!escapeBeam);
-    const nearPlayer = Math.hypot(target.x - player.x, target.y - player.y) < 42;
-    const labelY = nearPlayer ? Math.min(target.y - 12, player.y - 26) : target.y - 12;
-    scanTarget.style.transform = `translate(${target.x}px, ${labelY}px) translate(-50%, -100%)`;
-  }
-
-  for (const section of sections.values()) {
-    const center = section.box.getCenter(new THREE.Vector3());
-    center.y = 0;
-    const screen = projectOntoScan(center);
-    section.scanLabel.hidden =
-      Math.hypot(screen.x - player.x, screen.y - player.y) < 25 ||
-      (target && Math.hypot(screen.x - target.x, screen.y - target.y) < 45);
-    section.scanLabel.style.transform = `translate(${screen.x}px, ${screen.y}px) translate(-50%, -50%)`;
-  }
-}
-
-const highlightedBuildings = new Map();
-let hackPreview;
-let hackSweepPhase = 0;
-
-function restoreBuildingHighlight(building, highlight) {
-  building.material = highlight.originalMaterial;
-  scene.remove(highlight.sweep);
-  highlightedBuildings.delete(building);
-}
-
+const highlightedBuildings = new Set();
 function clearBuildingHighlight() {
-  for (const [building, highlight] of highlightedBuildings) restoreBuildingHighlight(building, highlight);
+  for (const building of highlightedBuildings) setXRay(building, false);
+  highlightedBuildings.clear();
 }
-
-function updateBuildingHighlight(elapsed) {
+function updateBuildingHighlight() {
   const direction = camera.getWorldDirection(new THREE.Vector3());
   const ray = new THREE.Raycaster(camera.position, direction, 0, playerShotRange);
-  if (dataVault?.visible) {
-    const vaultHit = ray.intersectObjects(dataVault.userData.shotTargets, false)[0];
+  if (state.dataVault?.visible) {
+    const vaultHit = ray.intersectObjects(state.dataVault.userData.shotTargets, false)[0];
     if (vaultHit) ray.far = vaultHit.distance;
   }
   const pierced = new Set();
   findShotBlocker(ray, pierced);
-  for (const [building, highlight] of highlightedBuildings) {
-    if (!pierced.has(building)) restoreBuildingHighlight(building, highlight);
-  }
-  if (pierced.size === 0) return;
-
-  if (!hackPreview) {
-    hackPreview = {
-      wireMaterials: new Map(),
-      sweepMaterial: glowMaterial(0xd8a2ff, 0.25),
-      sweepGeometry: new THREE.PlaneGeometry(1, 1),
-    };
-  }
-  if (highlightedBuildings.size === 0) hackSweepPhase = 0;
-  for (const building of pierced) {
-    if (highlightedBuildings.has(building)) continue;
-    const sweep = new THREE.Mesh(hackPreview.sweepGeometry, hackPreview.sweepMaterial);
-    sweep.rotation.x = -Math.PI / 2;
-    const box = building.userData.box;
-    const size = box.getSize(new THREE.Vector3());
-    box.getCenter(sweep.position);
-    sweep.scale.set(size.x + 1.8, size.z + 1.8, 1);
-    scene.add(sweep);
-    const color = building.material.emissive?.getHex() ?? 0x8affe2;
-    let wireMaterial = hackPreview.wireMaterials.get(color);
-    if (!wireMaterial) {
-      wireMaterial = glowMaterial(color, 0.45);
-      wireMaterial.wireframe = true;
-      hackPreview.wireMaterials.set(color, wireMaterial);
+  for (const building of highlightedBuildings) {
+    if (!pierced.has(building)) {
+      setXRay(building, false);
+      highlightedBuildings.delete(building);
     }
-    highlightedBuildings.set(building, { originalMaterial: building.material, sweep });
-    building.material = wireMaterial;
   }
-  hackSweepPhase = (hackSweepPhase + elapsed * 0.85) % 1;
-  for (const [building, { sweep }] of highlightedBuildings) {
-    const { min, max } = building.userData.box;
-    sweep.position.y = min.y + (max.y - min.y) * hackSweepPhase;
+  for (const building of pierced) {
+    if (!highlightedBuildings.has(building)) {
+      setXRay(building, true);
+      highlightedBuildings.add(building);
+    }
   }
-  const pulse = Math.sin(hackSweepPhase * Math.PI);
-  hackPreview.sweepMaterial.opacity = pulse * 0.34;
-  for (const material of hackPreview.wireMaterials.values()) material.opacity = 0.38 + pulse * 0.42;
 }
 
 let previousFrameTime;
@@ -3003,14 +1386,15 @@ function updatePlayer() {
   nextPos.y = playerHeight;
   const resolvedPosition = checkBuildingCollisions(currentPos, nextPos, playerRadius);
 
-  if (hackActive) {
-    alertEnforcersNear(resolvedPosition);
-    hackMoving = (resolvedPosition.x - currentPos.x) ** 2 + (resolvedPosition.z - currentPos.z) ** 2 > 1e-8;
-    charge = drainBuffer(charge, hackMoving, simulationStep);
-    updateChargeMeter();
-    if (charge <= 0) {
+  if (state.hackActive) {
+    surveillance.alertEnforcersNear(resolvedPosition);
+    state.hackMoving =
+      (resolvedPosition.x - currentPos.x) ** 2 + (resolvedPosition.z - currentPos.z) ** 2 > 1e-8;
+    state.charge = drainBuffer(state.charge, state.hackMoving, simulationStep);
+    hud.updateChargeMeter();
+    if (state.charge <= 0) {
       setHackActive(false);
-      showMessage('Buffer dry. Hack offline.');
+      hud.showMessage('Buffer dry. Hack offline.');
     }
   }
 
@@ -3022,82 +1406,82 @@ function updatePlayer() {
 }
 
 function updateHoloads(viewpoint, time, elapsed, power = 1) {
-  for (const ad of neonAds) {
+  for (const ad of state.neonAds) {
     ad.visible = viewpoint != null && ad.position.distanceToSquared(viewpoint) < 670 ** 2;
     if (!ad.visible) continue;
     const { phase, restY, material } = ad.userData;
     const signal = Math.sin(time * 1.6 + phase);
     const flicker = 0.15 + 0.42 * Math.sin(time * 8 + phase) ** 2;
-    ad.rotation.y += 0.6 * elapsed;
+    ad.rotation.y += 0.22 * elapsed;
     ad.position.y = restY + signal * 1.4;
     material.opacity = (0.82 + 0.15 * signal) * (power + (1 - power) * flicker);
   }
 }
 
 function animate(frameTime) {
-  if (escaped && !extractionSequence) return;
+  if (state.escaped && !state.extractionSequence) return;
   requestAnimationFrame(animate);
   const elapsed = Math.min(0.1, (frameTime - (previousFrameTime ?? frameTime)) / 1000);
   previousFrameTime = frameTime;
   if (!sceneLoaded) return;
-  if (extractionSequence) {
-    updateExtractionSequence(elapsed);
+  if (state.extractionSequence) {
+    extraction.updateExtractionSequence(elapsed);
     return;
   }
 
-  if (gameplayReady) pendingSimulationTime += elapsed;
-  while (!isDead && !syncing && !escaped && pendingSimulationTime + 1e-9 >= simulationStep) {
+  if (state.gameplayReady) pendingSimulationTime += elapsed;
+  while (
+    !state.isDead &&
+    !state.syncing &&
+    !state.escaped &&
+    pendingSimulationTime + 1e-9 >= simulationStep
+  ) {
     pendingSimulationTime -= simulationStep;
     updateTraffic();
-    if (!isDead) {
-      updateTransportSupply(simulationStep);
+    if (!state.isDead) {
+      traffic.updateTransportSupply(simulationStep);
       updatePlayer();
-      updateKeyPickup(simulationStep);
-      updateEscape();
-      if (!syncing && !escaped) updateMoon(simulationStep);
+      progression.updateKeyPickup(simulationStep);
+      progression.updateEscape();
+      if (!state.syncing && !state.escaped) updateMoon(simulationStep);
     }
   }
-  if (escaped) return;
-  updateArenaStatus();
-  if (isDead || syncing || escaped) pendingSimulationTime = 0;
+  if (state.escaped) return;
+  hud.updateArenaStatus();
+  if (state.isDead || state.syncing || state.escaped) pendingSimulationTime = 0;
 
   updateExplosions();
-  updateVaultBeacon(elapsed);
-  updateDroppedKey(droppedKey, elapsed);
-  updateVaultBurst(elapsed);
-  updateSkimmerSweep(elapsed);
-  updateEscapeBeam(escapeBeam, elapsed);
+  for (let i = passages.length - 1; i >= 0; i--) {
+    const progress = passages[i].material.uniforms.progress;
+    progress.value += elapsed / 1.45;
+    if (progress.value >= 1) disposeObjects(passages.splice(i, 1));
+  }
+  progression.updateVaultBeacon(elapsed);
+  updateDroppedKey(state.droppedKey, elapsed);
+  progression.updateVaultBurst(elapsed);
+  surveillance.updateSkimmerSweep(elapsed);
+  updateEscapeBeam(state.escapeBeam, elapsed);
   updateMoonBlast(moonBlast, elapsed);
   const time = frameTime / 1000;
-  updateHoloads(birdViewActive ? null : camera.position, time, elapsed);
-
-  if (enableWallAnimation) {
-    const cameraPos = camera.position;
-    wallParticleSystems.forEach((system) => {
-      if (!system.userData.wall.userData.isPassable) {
-        const positions = system.geometry.attributes.position.array;
-        const speeds = system.userData.speeds;
-        const baseYs = system.userData.baseYs;
-        const distToWall = Math.min(cameraPos.distanceTo(system.position), 200);
-        const detailFactor = 1 - distToWall / 200;
-        system.material.opacity = Math.max(0.2, detailFactor * 0.8);
-        for (let i = 0; i < positions.length / 3; i++) {
-          positions[i * 3 + 1] += speeds[i] * elapsed * 60;
-          if (positions[i * 3 + 1] > wallHeight) {
-            positions[i * 3 + 1] = baseYs[i];
-          }
-        }
-        system.geometry.attributes.position.needsUpdate = true;
-      }
-    });
+  if (sun.visible) {
+    sun.lookAt(camera.position);
+    if (!reducedMotion.matches) sun.userData.halo.rotation.z += elapsed * (state.moonAttack ? 1.95 : 0.33);
   }
+  if (!reducedMotion.matches) {
+    updateDistrict(time, elapsed);
+    for (const plane of state.airplanes) poseAircraft(plane, time, elapsed);
+    for (const car of state.cars) poseTransport(car, time, elapsed);
+  }
+  updateHoloads(state.birdViewActive ? null : camera.position, time, elapsed);
 
-  const canHighlight = hackActive && !isDead && !syncing && !escaped;
-  if (canHighlight) updateBuildingHighlight(elapsed);
+  for (const system of wallParticleSystems) updateWallParticles(system, camera.position, elapsed);
+
+  const canHighlight = state.hackActive && !state.isDead && !state.syncing && !state.escaped;
+  if (canHighlight) updateBuildingHighlight();
   else clearBuildingHighlight();
-  chargeMeter.classList.toggle('pulse', canHighlight);
+  hud.chargeMeter.classList.toggle('pulse', canHighlight);
 
-  const mapView = isDead || birdViewActive;
+  const mapView = state.isDead;
   if (mapView) {
     const center = cityBounds.getCenter(new THREE.Vector3());
     const size = cityBounds.getSize(new THREE.Vector3());
@@ -3107,8 +1491,11 @@ function animate(frameTime) {
     birdCamera.lookAt(center.x, 0, center.z);
     birdCamera.rotation.y += Math.PI;
   }
-  updateScanOverlay();
-  if (scanPassages?.visible) scanPassages.material.opacity = 0.78 + 0.22 * Math.sin(time * 2.8);
+  hud.updateScanOverlay();
+  if (!hud.scanOverlay.hidden) {
+    scene.updateMatrixWorld();
+    return;
+  }
   renderer.render(scene, mapView ? birdCamera : camera);
 }
 requestAnimationFrame(animate);
@@ -3118,63 +1505,99 @@ window.addEventListener('resize', () => {
   camera.updateProjectionMatrix();
   birdCamera.aspect = window.innerWidth / window.innerHeight;
   birdCamera.updateProjectionMatrix();
-  if (extractionSequence) {
-    extractionSequence.shotCamera.aspect = camera.aspect;
-    extractionSequence.shotCamera.updateProjectionMatrix();
+  if (state.extractionSequence) {
+    state.extractionSequence.shotCamera.aspect = camera.aspect;
+    state.extractionSequence.shotCamera.updateProjectionMatrix();
   }
   renderer.setSize(window.innerWidth, window.innerHeight);
-  if (isDead) {
-    showNoiseOverlay();
+  if (state.isDead) {
+    hud.showNoiseOverlay();
   }
 });
 
-const {
-  playLaserSound,
-  playEnforcerSignal,
-  playExplosionSound,
-  playVictoryMusic,
-  playSkimmerSweep,
-  playVaultFracture,
-  playMoonWarning,
-  playDeath,
-  playPickup,
-  playDeparture,
-  startMusicOnInteraction,
-  stopAudio,
-} = createAudio({
-  finished: () => isDead || escaped,
-  extracting: () => !!escapeBeam,
-  ready: () => gameplayReady,
+const audio = createAudio({
+  finished: () => state.isDead || state.escaped,
+  extracting: () => !!state.escapeBeam,
+  ready: () => state.gameplayReady,
 });
-document.addEventListener('click', startMusicOnInteraction);
+document.addEventListener('click', audio.startMusicOnInteraction);
+document.getElementById('again').onclick = () => location.reload();
+
+const hud = createHud({ state, camera, sections, hackPenetrationDepth });
+const traffic = createTraffic({
+  state,
+  checkBuildingCollisions,
+  scene,
+  camera,
+  carGeometry,
+  siteClear,
+  disposeObjects,
+  reducePlayerHealth,
+  sections,
+});
+const surveillance = createSurveillance({
+  state,
+  raycastBuildings,
+  checkBuildingCollisions,
+  scene,
+  camera,
+  cityBounds,
+  sections,
+
+  hud,
+  audio,
+});
+const extraction = createExtraction({
+  state,
+  scene,
+  camera,
+  renderer,
+  sun,
+  siteClear,
+  openingBackdrop,
+  disposeObjects,
+
+  updateHoloads,
+  audio,
+});
+const progression = createProgression({
+  state,
+  raycastBuildings,
+  scene,
+  camera,
+  hud,
+  buildMapSection,
+  streetObjective,
+  openingBackdrop,
+  retryMapButton,
+  disposeObjects,
+  activateSection,
+  surveillance,
+  raiseMoonAlert,
+  decryptSector,
+  extraction,
+  clearMoonStrike,
+  expandMap,
+  isSolidBuilding,
+  hackPenetrationDepth,
+  setHackActive,
+  clearBuildingHighlight,
+  audio,
+});
 
 const { keys, movementDirection, hasTouchControls, showDesktopHints, flyButton, updateLook } = bindControls({
   camera,
-  canPlay: () => gameplayReady && !isDead && !syncing && !escaped,
+  canPlay: () => state.gameplayReady && !state.isDead && !state.syncing && !state.escaped,
   toggleHack,
   toggleScan,
   shoot,
-  startMusicOnInteraction,
+  startMusicOnInteraction: audio.startMusicOnInteraction,
 });
-
-function flashResourceMeter(meter, state) {
-  if (state === 'damaged' && meter.classList.contains('damaged')) return;
-  const restart = meter.classList.contains(state);
-  clearTimeout(resourceFlashTimeouts.get(meter));
-  meter.classList.remove('damaged');
-  meter.classList.remove('restored');
-  if (restart) void meter.offsetWidth;
-  meter.classList.add(state);
-  resourceFlashTimeouts.set(
-    meter,
-    setTimeout(() => meter.classList.remove(state), 400),
-  );
-}
 
 function reducePlayerHealth(amount) {
   playerHealth = Math.max(0, playerHealth - amount);
-  healthDisplay.innerText = 'LINK INTEGRITY ' + playerHealth + '%';
-  flashResourceMeter(healthDisplay, 'damaged');
+  hud.updateHealth(playerHealth);
+  hud.flashResourceMeter(hud.healthDisplay, 'damaged');
 
   // Use the same hit indicator effect as when shot
   const hitIndicator = document.getElementById('hitIndicator');
@@ -3189,10 +1612,10 @@ function reducePlayerHealth(amount) {
 }
 
 function regenerateHealth(amount = 1) {
-  if (!isDead && playerHealth < 100 && amount > 0) {
+  if (!state.isDead && playerHealth < 100 && amount > 0) {
     playerHealth = Math.min(100, playerHealth + amount);
-    healthDisplay.innerText = 'LINK INTEGRITY ' + playerHealth + '%';
-    flashResourceMeter(healthDisplay, 'restored');
+    hud.updateHealth(playerHealth);
+    hud.flashResourceMeter(hud.healthDisplay, 'restored');
   }
 }
 playOpening();

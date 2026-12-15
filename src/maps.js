@@ -1,3 +1,4 @@
+import { facade, transitLanes } from './district.js';
 import * as THREE from 'three';
 import { FontLoader } from 'three/addons/loaders/FontLoader.js';
 import { TextGeometry } from 'three/addons/geometries/TextGeometry.js';
@@ -118,6 +119,8 @@ function generateMapData(x, z, { minLat, maxLat, minLon, maxLon }) {
   return { elements };
 }
 
+// Keep routing nodes independent while drawing the two street layers in
+// two calls per sector. Explicit segment pairs avoid joining unrelated roads.
 function createMapLoader({ cyberpunkColors, disposeObjects, useGeneratedMap = false }) {
   const fontReady = useGeneratedMap
     ? null
@@ -165,17 +168,6 @@ function createMapLoader({ cyberpunkColors, disposeObjects, useGeneratedMap = fa
           const isClosed = points.length > 3 && points[0].distanceTo(points[points.length - 1]) < 1;
           if (el.tags) {
             if (el.tags.highway) {
-              const streetMaterial = new THREE.LineBasicMaterial({ color: 0x111111 });
-              const streetGeometry = new THREE.BufferGeometry().setFromPoints(points);
-              const streetLine = new THREE.Line(streetGeometry, streetMaterial);
-              streetLine.position.y = 0.01;
-              section.group.add(streetLine);
-              const neonMaterial = new THREE.LineBasicMaterial({
-                color: cyberpunkColors[Math.floor(Math.random() * cyberpunkColors.length)],
-              });
-              const neonLine = new THREE.Line(streetGeometry, neonMaterial);
-              neonLine.position.y = 0.02;
-              section.group.add(neonLine);
               section.roads.push({ points });
               if (el.tags.name && font) {
                 const midIndex = Math.floor(points.length / 2);
@@ -187,33 +179,31 @@ function createMapLoader({ cyberpunkColors, disposeObjects, useGeneratedMap = fa
                 const angle = Math.atan2(direction.z, direction.x);
                 const textGeo = new TextGeometry(el.tags.name, {
                   font,
-                  size: 1,
-                  depth: 0.5,
+                  size: 0.75,
+                  depth: 0.01,
                   curveSegments: 2,
                 });
-                const textMaterial = new THREE.MeshPhongMaterial({
-                  color: cyberpunkColors[Math.floor(Math.random() * cyberpunkColors.length)],
-                  emissive: cyberpunkColors[Math.floor(Math.random() * cyberpunkColors.length)],
-                  emissiveIntensity: 0.7,
-                });
+                const textMaterial = new THREE.MeshBasicMaterial({ color: 0x669dbc });
                 const textMesh = new THREE.Mesh(textGeo, textMaterial);
-                textMesh.position.set(midPoint.x, 0.02, midPoint.z);
-                textMesh.rotation.y = -angle;
+                textMesh.position.set(midPoint.x, 0.05, midPoint.z);
+                textMesh.rotation.set(-Math.PI / 2, -angle, 0, 'YXZ');
+                textMesh.translateY(0.45);
                 section.group.add(textMesh);
               }
             } else if (el.tags.building && isClosed) {
               const shapePoints = points.map((p) => new THREE.Vector2(p.x, p.z));
               const shape = new THREE.Shape(shapePoints);
-              const buildingHeight =
-                buildingHeightMin + Math.random() * (buildingHeightMax - buildingHeightMin);
+              // Keep landmark silhouettes and lighting stable across runs and tile boundaries.
+              const id = Math.abs(el.id ?? section.buildings.length);
+              const fraction = (Math.imul(id, 2654435761) >>> 0) / 2 ** 32;
+              const buildingHeight = buildingHeightMin + fraction * (buildingHeightMax - buildingHeightMin);
               const extrudeSettings = { steps: 1, depth: buildingHeight, bevelEnabled: false };
               const buildingGeometry = new THREE.ExtrudeGeometry(shape, extrudeSettings);
-              const buildingMaterial = new THREE.MeshPhongMaterial({
-                color: 0x111111,
-                emissive: cyberpunkColors[Math.floor(Math.random() * cyberpunkColors.length)],
-                // Match the old half-bright facade after sRGB output conversion.
-                emissiveIntensity: 0.214,
-              });
+              const buildingMaterial = facade(
+                buildingGeometry,
+                buildingHeight,
+                cyberpunkColors[id % cyberpunkColors.length],
+              );
               const buildingMesh = new THREE.Mesh(buildingGeometry, buildingMaterial);
               buildingMesh.rotation.x = Math.PI / 2;
               buildingMesh.position.y = buildingHeight;
@@ -234,6 +224,7 @@ function createMapLoader({ cyberpunkColors, disposeObjects, useGeneratedMap = fa
           }
         }
       });
+      if (section.roads.length) section.group.add(transitLanes(section.roads));
     } catch (error) {
       disposeObjects([section.group]);
       throw error;

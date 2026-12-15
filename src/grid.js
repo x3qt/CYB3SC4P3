@@ -61,3 +61,30 @@ export {
   isOpenPosition,
   latLonToXY,
 };
+
+// A straight line between two shared-edge crossings stays in the intervening
+// sector. Search only when a direct step is blocked, on a grid of at most 9 tiles.
+export function sectorCrossings(start, goal, sections) {
+  const tiles = Array.from(sections.values());
+  const first = tiles.find((tile) => isPointInSection(start, tile.box));
+  if (!first) return [];
+  const visited = new Set([first]);
+  const queue = [{ tile: first, path: [] }];
+  for (const { tile, path } of queue) {
+    if (isPointInSection(goal, tile.box)) return path;
+    for (const neighbor of tiles) {
+      if (visited.has(neighbor)) continue;
+      const edge = tile.box.clone().intersect(neighbor.box);
+      if (edge.isEmpty()) continue;
+      // Diagonal neighbors share a corner, which is not an open passage.
+      if (edge.min.x === edge.max.x && edge.min.z === edge.max.z) continue;
+      // Cross near the destination side without clipping the wall at a corner.
+      const crossing = edge.clampPoint(goal, new THREE.Vector3());
+      crossing.lerp(edge.getCenter(new THREE.Vector3()), 0.1);
+      crossing.y = start.y;
+      visited.add(neighbor);
+      queue.push({ tile: neighbor, path: [...path, crossing] });
+    }
+  }
+  return [];
+}

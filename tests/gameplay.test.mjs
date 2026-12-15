@@ -1,12 +1,15 @@
+import { scanProjection } from '../src/scan.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { Box3, Vector2, Vector3 } from 'three';
+import { Box3, BoxGeometry, Mesh, Vector2, Vector3 } from 'three';
 import { buildCollisionEdges, createCollisionIndex } from '../src/collision.js';
 import { sectionBounds, latLonToXY, isOpenPosition } from '../src/grid.js';
 import { createMapLoader, generateMapData } from '../src/maps.js';
 import { moveTransport } from '../src/navigation.js';
 import { movementDelta, drainBuffer, bufferPercent, simulationStep } from '../src/player.js';
+import { createWallParticles, updateWallParticles } from '../src/effects.js';
+import { advancePatrol } from '../src/surveillance.js';
 import { createSectorSync } from '../src/transition.js';
 
 test('sector sync remains paused through load and setup errors, then commits once', async () => {
@@ -70,14 +73,18 @@ test('Hack reserves zero for depletion and drains twice as fast while moving', (
   assert.equal(bufferPercent(drainBuffer(0.03, true, simulationStep)), 0);
 });
 
-test('a transport on a real road turns back at a locked sector and can cross once open', () => {
-  const { elements } = JSON.parse(readFileSync(new URL('../public/maps/-1,-1.json', import.meta.url)));
-  const road = elements.find((el) => el.type === 'way' && el.id === 25229915);
-  const points = road.nodes.map((id) => {
+function roadPoints(tile, wayId) {
+  const { elements } = JSON.parse(readFileSync(new URL(`../public/maps/${tile}.json`, import.meta.url)));
+  const road = elements.find((el) => el.type === 'way' && el.id === wayId);
+  return road.nodes.map((id) => {
     const { lat, lon } = elements.find((el) => el.type === 'node' && el.id === id);
     const { x, y } = latLonToXY(lat, lon);
     return new Vector3(x, 0, y);
   });
+}
+
+test('a transport on a real road turns back at a locked sector and can cross once open', () => {
+  const points = roadPoints('-1,-1', 25229915);
   const sections = [sectionBounds(0, 0), sectionBounds(0, -1), sectionBounds(-1, -1)];
   const car = () => ({
     position: points[1].clone(),
@@ -125,4 +132,92 @@ test('offline sectors are deterministic and build actual Three.js meshes', async
   assert.ok(
     section.buildings.every((building) => building.isMesh && building.userData.collisionEdges.length === 4),
   );
+});
+
+test('a near-boundary node never advances the transport into two locked targets', () => {
+  const points = roadPoints('0,0', 104193536);
+  const sections = [sectionBounds(0, 0)];
+  const car = {
+    position: points[30].clone(),
+    rotation: {},
+    userData: { road: { points }, currentIndex: 30, dir: -1, speed: 1.01, bounceVelocity: new Vector3() },
+  };
+  assert.ok(!isOpenPosition(points[29], sections) && !isOpenPosition(points[28], sections));
+  for (let step = 0; step < 25; step++) {
+    moveTransport(car, sections, 0);
+    assert.ok(isOpenPosition(car.position, sections));
+    assert.ok(isOpenPosition(points[car.userData.currentIndex], sections));
+  }
+  assert.equal(car.userData.dir, 1);
+  assert.ok(car.userData.currentIndex >= 31);
+});
+
+test('a returning skimmer reaches its waypoint around the locked corner of the first three sectors', () => {
+  const sections = [sectionBounds(0, 0), sectionBounds(0, -1), sectionBounds(-1, -1)];
+  const start = new Vector3(-120, 88, 350);
+  const goal = new Vector3(629.808345, 88, -534.336);
+  const patrol = { route: [start, goal], waypoint: 1 };
+  const airplane = { position: start.clone(), rotation: {}, userData: { surveillance: patrol } };
+  for (let i = 0; i < 3600 && patrol.waypoint === 1; i++) {
+    const before = airplane.position.clone();
+    advancePatrol(airplane, sections, simulationStep);
+    assert.ok(isOpenPosition(airplane.position, sections));
+    assert.ok(airplane.position.distanceTo(before) <= 30 * simulationStep + 1e-8);
+  }
+  assert.equal(patrol.waypoint, 0);
+  assert.ok(airplane.position.equals(goal));
+});
+
+test('wall particles fade with distance to the nearest wall surface, even far from the origin', () => {
+  const wall = new Mesh(new BoxGeometry(800, 300, 5));
+  wall.position.set(1200, 150, 700);
+  wall.userData.box = new Box3().setFromObject(wall);
+  const particles = createWallParticles(wall, 'x');
+  assert.equal(particles.material.transparent, true);
+  assert.equal(particles.material.depthWrite, false);
+  for (const [z, opacity] of [
+    [702.5, 0.8],
+    [802.5, 0.4],
+    [1002.5, 0.2],
+  ]) {
+    updateWallParticles(particles, new Vector3(1550, 4, z), simulationStep);
+    assert.equal(particles.material.opacity, opacity);
+  }
+});
+
+test('street layers batch separate roads without adding a connecting segment', () => {
+  const loader = createMapLoader({
+    cyberpunkColors: [0xff0000],
+    useGeneratedMap: true,
+    disposeObjects: () => {},
+  });
+  const elements = [0, 1, 2, 3].map((id) => ({ type: 'node', id, lat: 53.891, lon: 27.55 + id * 0.001 }));
+  for (const nodes of [
+    [0, 1],
+    [2, 3],
+  ])
+    elements.push({ type: 'way', nodes, tags: { highway: 'residential' } });
+  const section = loader.buildMapSection(0, 0, sectionBounds(0, 0).box, { elements });
+  assert.equal(section.roads.length, 2);
+  assert.equal(section.group.children.length, 1);
+  const { position, uv } = section.group.children[0].geometry.attributes;
+  assert.equal(position.count, 12);
+  for (const start of [0, 6]) {
+    assert.equal(uv.getY(start), 0);
+    assert.ok(uv.getY(start + 2) > 0);
+    const road = section.roads[start / 6];
+    for (let i = 0; i < 6; i++) {
+      const expected = road.points[[0, 0, 1, 0, 1, 1][i]];
+      const actual = new Vector3().fromBufferAttribute(position, start + i);
+      assert.ok(Math.abs(actual.distanceTo(expected) - 3.2) < 0.001);
+    }
+  }
+});
+
+test('Scan keeps the city north-up and respects the HUD margins', () => {
+  const box = new Box3(new Vector3(-200, 0, -200), new Vector3(200, 300, 200));
+  const project = scanProjection(box, 800, 540, 100, 40);
+  assert.deepEqual(project(box.max), { x: 200, y: 100 });
+  assert.deepEqual(project(box.min), { x: 600, y: 500 });
+  assert.deepEqual(project(new Vector3()), { x: 400, y: 300 });
 });

@@ -2,14 +2,15 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <link rel="icon" type="image/svg+xml" href="favicon.svg" />
     <title>CYB3SC4P3</title>
     <link rel="stylesheet" href="./src/game.css" />
   </head>
   <body>
     <div id="info">
-      WASD Move · Mouse Aim · Left click Fire · <span id="hackShortcut">F Hack (locked)</span> · M Scan
+      <kbd>WASD</kbd> Move <kbd>Mouse</kbd> Aim <kbd>LMB</kbd> Fire <kbd>M</kbd> Scan <kbd>F</kbd>
+      <span id="hackShortcut">Hack locked</span>
     </div>
     <a
       id="mapAttribution"
@@ -19,9 +20,15 @@
       hidden
       >© OpenStreetMap contributors</a
     >
-    <div id="chargeMeter">DECRYPT BUFFER 0%</div>
-    <div id="health">LINK INTEGRITY 100%</div>
+    <div id="chargeMeter"><b>0%</b> Decrypt buffer</div>
+    <div id="health"><b>100%</b> Link integrity</div>
     <div id="arenaStatus" hidden>
+      <div id="district">
+        <svg id="crest" viewBox="0 0 32 32" aria-hidden="true">
+          <path fill="currentColor" fill-rule="evenodd" /></svg
+        ><span id="sector"></span><span id="keys"></span>
+      </div>
+      <div id="bearing" hidden></div>
       <div id="arenaObjective"></div>
       <div id="hackStatus"></div>
       <div id="moonStatus"></div>
@@ -29,20 +36,25 @@
       <div id="enforcerStatus"></div>
     </div>
     <div id="scanOverlay" hidden>
+      <canvas id="scanMap"></canvas>
       <div id="scanSectors"></div>
       <div id="scanHeading" aria-hidden="true">▲</div>
       <div id="scanTarget"></div>
-      <div id="scanLegend">Teal dashes · Open route through ICE</div>
+      <div id="scanLegend">
+        <strong>SCAN</strong> <i>●</i> Transit <em>●</em> Watchdog <u>●</u> Skimmer <i>┄</i> Open ICE
+      </div>
     </div>
     <div id="breachOverlay" hidden aria-hidden="true"></div>
     <div id="extractionFlash" hidden aria-hidden="true"></div>
     <div id="openingBackdrop" aria-hidden="true"></div>
     <div id="intro" hidden></div>
+    <div id="skip">PRESS A KEY OR TAP TO SKIP</div>
     <div id="interceptHint" hidden></div>
     <section id="extractionReport" hidden role="status">
       <h1>THE NET IS YOURS</h1>
       <p>You left the Supervisor guarding an open city.</p>
       <div id="extractionNetwork" aria-hidden="true"></div>
+      <button id="again" type="button">Reconnect</button>
     </section>
     <div id="gameOver"></div>
     <button id="retry-map" type="button" hidden>Retry sector sync</button>
@@ -54,8 +66,9 @@
     <div id="controls">
       <div id="left-joystick" class="joystick"></div>
       <div id="right-joystick" class="joystick"></div>
-      <div id="map-button" class="control-button">SCAN</div>
-      <div id="fly-button" class="control-button locked">HACK</div>
+      <button id="fire-button" class="control-button">FIRE</button
+      ><button id="map-button" class="control-button">SCAN</button>
+      <button id="fly-button" class="control-button locked">HACK</button>
     </div>
     <script type="module" src="./src/main.js"></script>
   </body>
