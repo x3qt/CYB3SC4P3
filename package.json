@@ -1,0 +1,29 @@
+{
+  "name": "cyb3sc4p3",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.25.0",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "test": "node --test",
+    "format": "prettier --write src tests *.config.js index.html",
+    "lint": "eslint .",
+    "check": "pnpm lint && pnpm test && pnpm build"
+  },
+  "dependencies": {
+    "three": "0.187.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.0",
+    "prettier": "3.10.3",
+    "vite": "8.4.4",
+    "vite-plugin-singlefile": "^2.3.4"
+  }
+}
